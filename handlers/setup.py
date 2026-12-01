@@ -520,17 +520,25 @@ async def setteam_callback(update: Update, context: ContextTypes.DEFAULT_TYPE) -
     await _render_setup_card(query, context, dorm_id)
 
 async def setup_back_callback(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
-    """Return to main setup card."""
+    """Return to main setup card (restricted to this dorm's admin)."""
     query = update.callback_query
     if not query:
         return
     try:
+        dorm_id = int(query.data.split("_")[2])
+    except (ValueError, IndexError):
+        await query.answer("Invalid dorm reference.", show_alert=True)
+        return
+
+    dorm = await db.get_dorm(dorm_id)
+    if not dorm or query.from_user.id != dorm.get("admin_id"):
+        await query.answer("Only the dorm admin can access setup.", show_alert=True)
+        return
+
+    try:
         await query.answer()
     except Exception:
         pass
-
-    parts = query.data.split("_")
-    dorm_id = int(parts[2])
     await _render_setup_card(query, context, dorm_id)
 
 async def _render_setup_card(query, context, dorm_id: int) -> None:

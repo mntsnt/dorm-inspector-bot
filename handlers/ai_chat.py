@@ -121,6 +121,11 @@ async def handle_ai_mention(update: Update, context: ContextTypes.DEFAULT_TYPE) 
     # Resolve target dorm without cross-dorm leakage
     if is_group:
         dorm_id = chat.id
+        dorm = await db.get_dorm(dorm_id)
+        if dorm:
+            member = await db.get_dorm_member(dorm_id, user.id)
+            if not member and user.id != dorm.get("admin_id"):
+                return
     else:
         user_dorms = await db.get_user_dorms(user.id)
         if user_dorms:
@@ -186,6 +191,12 @@ async def inspector_command(update: Update, context: ContextTypes.DEFAULT_TYPE) 
     is_group = chat.type in ("group", "supergroup")
     if is_group:
         dorm_id = chat.id
+        dorm = await db.get_dorm(dorm_id)
+        if dorm:
+            member = await db.get_dorm_member(dorm_id, user.id)
+            if not member and user.id != dorm.get("admin_id"):
+                await message.reply_text("You are not a member of this dorm.")
+                return
     else:
         user_dorms = await db.get_user_dorms(user.id)
         if user_dorms:
@@ -242,12 +253,29 @@ async def inspector_command(update: Update, context: ContextTypes.DEFAULT_TYPE) 
         logger.warning("Could not send AI command reply: %s", e)
 
 async def reset_ai_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
-    """Clear AI conversational memory for the current chat."""
+    """Clear AI conversational memory for the current chat scoped to the caller's dorm."""
     message = update.effective_message
+    user = update.effective_user
     chat = update.effective_chat
-    if not message or not chat:
+    if not message or not chat or not user:
         return
-    await db.clear_ai_chat_history(chat.id)
+    dorm_id = None
+    if chat.type == "private":
+        from handlers.commands import _resolve_user_dorm
+        dorm = await _resolve_user_dorm(user.id)
+        if not dorm:
+            await message.reply_text("This bot is only for registered dorm members.")
+            return
+        dorm_id = dorm["dorm_id"]
+    else:
+        dorm = await db.get_dorm(chat.id)
+        if dorm:
+            member = await db.get_dorm_member(chat.id, user.id)
+            if not member and user.id != dorm.get("admin_id"):
+                await message.reply_text("You are not a member of this dorm.")
+                return
+            dorm_id = dorm["dorm_id"]
+    await db.clear_ai_chat_history(chat.id, dorm_id=dorm_id)
     await message.reply_text("Chat memory cleared! Clean slate. Don't make me repeat the dorm rules. What do you need?")
 
 async def ai_status_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
@@ -262,8 +290,16 @@ async def ai_status_command(update: Update, context: ContextTypes.DEFAULT_TYPE) 
     dorm_id = chat.id if is_group else None
     from handlers.commands import _resolve_target_dorm
     dorm = await _resolve_target_dorm(dorm_id=dorm_id, user_id=user.id)
-    target_dorm_id = dorm["dorm_id"] if dorm else (dorm_id or getattr(config, "DEFAULT_GROUP_ID", -1002378440774))
-    dorm_name = dorm["dorm_name"] if dorm else "Default Dorm"
+    if not dorm:
+        await message.reply_text("No active dorm found. Send /setup in your dorm group or join with your invite link.")
+        return
+    target_dorm_id = dorm["dorm_id"]
+    if is_group:
+        member = await db.get_dorm_member(target_dorm_id, user.id)
+        if not member and user.id != dorm.get("admin_id"):
+            await message.reply_text("You are not a member of this dorm.")
+            return
+    dorm_name = dorm["dorm_name"]
 
     from services.ai_service import get_available_ai_providers, get_api_key
     dorm_key = await db.get_dorm_ai_key(target_dorm_id)

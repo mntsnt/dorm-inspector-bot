@@ -32,7 +32,7 @@ async def swap_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -> No
         dorm = await db.get_dorm(dorm_id)
         if dorm:
             member = await db.get_dorm_member(dorm_id, user.id)
-            if not member and user.id != getattr(config, "ADMIN_ID", 6163528558):
+            if not member:
                 await message.reply_text("You are not a member of this dorm.")
                 return
     else:
@@ -197,10 +197,11 @@ async def swap_callback_handler(update: Update, context: ContextTypes.DEFAULT_TY
     target_id = swap_req["target_id"]
     requester_id = swap_req["requester_id"]
 
-    # Security check: Only the targeted roommate can click Accept or Decline
-    if user.id != target_id:
-        target_member = await db.get_dorm_member(dorm_id, target_id)
-        t_name = target_member["name"] if target_member else f"ID {target_id}"
+    # Security check: Only the targeted roommate (who must be a member of this dorm) can respond
+    target_member = await db.get_dorm_member(dorm_id, user.id)
+    if user.id != target_id or not target_member:
+        existing_target = await db.get_dorm_member(dorm_id, target_id)
+        t_name = existing_target["name"] if existing_target else f"ID {target_id}"
         await query.answer(f"Only {t_name} can respond to this swap request!", show_alert=True)
         return
 

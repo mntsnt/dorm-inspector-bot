@@ -2279,10 +2279,12 @@ class TestDormInspectorBot(unittest.IsolatedAsyncioTestCase):
         self.assertIsNotNone(found2)
         self.assertEqual(found2["dorm_id"], default_dorm["dorm_id"])
 
-        # With DORM-101 legacy alias
-        found3 = await db.get_dorm_by_code("DORM-101")
+        # Without DORM- prefix (e.g. 'XXXX-YYYY')
+        found3 = await db.get_dorm_by_code(default_dorm["dorm_code"].replace("DORM-", ""))
         self.assertIsNotNone(found3)
         self.assertEqual(found3["dorm_id"], default_dorm["dorm_id"])
+        # Guessable fallback aliases are disabled for privacy
+        self.assertIsNone(await db.get_dorm_by_code("DORM-101"))
 
         # With # prefix and lowercase
         found4 = await db.get_dorm_by_code(f"#{default_dorm['dorm_code'].lower()}")

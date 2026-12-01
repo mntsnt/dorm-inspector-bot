@@ -588,7 +588,7 @@ def _get_dorm_by_code_sync(code: str) -> Optional[Dict[str, Any]]:
             return dict(row)
 
         # 2. Match compact stripped characters (ignores hyphens, spaces, and casing)
-        if compact:
+        if compact and len(compact) >= 3:
             cursor.execute("""
                 SELECT * FROM dorms
                 WHERE REPLACE(REPLACE(REPLACE(UPPER(dorm_code), 'DORM-', ''), 'DORM', ''), '-', '') = ?
@@ -607,28 +607,6 @@ def _get_dorm_by_code_sync(code: str) -> Optional[Dict[str, Any]]:
         row = cursor.fetchone()
         if row:
             return dict(row)
-
-        # 4. Check fallback to default dorm for legacy/common code ("DORM-101", "101", "DEFAULT", "ACTIVE", "MAIN")
-        if clean in ("DORM-101", "101", "DORM101", "DEFAULT", "ACTIVE", "MAIN", "PRIMARY") or compact in ("101", "DEFAULT", "ACTIVE", "MAIN", "PRIMARY"):
-            default_gid = getattr(config, "DEFAULT_GROUP_ID", -1002378440774)
-            cursor.execute("SELECT * FROM dorms WHERE dorm_id = ?", (default_gid,))
-            row = cursor.fetchone()
-            if row:
-                return dict(row)
-            cursor.execute("SELECT * FROM dorms WHERE status = 'active' LIMIT 1")
-            row = cursor.fetchone()
-            if row:
-                return dict(row)
-
-        # 5. Direct match if code is numeric dorm_id (for internal/admin convenience)
-        try:
-            num_id = int(code.strip())
-            cursor.execute("SELECT * FROM dorms WHERE dorm_id = ? LIMIT 1", (num_id,))
-            row = cursor.fetchone()
-            if row:
-                return dict(row)
-        except ValueError:
-            pass
 
         return None
 
@@ -2121,20 +2099,47 @@ async def get_connection_status(dorm_id: Optional[int] = None) -> tuple:
     pending_list = [MemberItem(m) if isinstance(m, dict) else m for m in members if (m["user_id"] if isinstance(m, dict) else m.user_id) not in connected_ids]
     return len(connected_list), len(members), connected_list, pending_list
 
-def _update_member_id_sync(old_id: int, new_id: int) -> None:
+def _update_member_id_sync(old_id: int, new_id: int, dorm_id: Optional[int] = None) -> None:
     if old_id == new_id:
         return
     with _get_connection() as conn:
         cursor = conn.cursor()
-        cursor.execute("SELECT 1 FROM dorm_members WHERE user_id = ?", (new_id,))
-        new_in_members = cursor.fetchone()
-        cursor.execute("SELECT 1 FROM dorm_members WHERE user_id = ?", (old_id,))
-        old_in_members = cursor.fetchone()
+        if dorm_id is not None:
+            cursor.execute("SELECT 1 FROM dorm_members WHERE dorm_id = ? AND user_id = ?", (dorm_id, new_id))
+            new_in_members = cursor.fetchone()
+            cursor.execute("SELECT 1 FROM dorm_members WHERE dorm_id = ? AND user_id = ?", (dorm_id, old_id))
+            old_in_members = cursor.fetchone()
+            if old_in_members and not new_in_members:
+                conn.execute("UPDATE dorm_members SET user_id = ? WHERE dorm_id = ? AND user_id = ?;", (new_id, dorm_id, old_id))
+            elif old_in_members and new_in_members:
+                conn.execute("DELETE FROM dorm_members WHERE dorm_id = ? AND user_id = ?;", (dorm_id, old_id))
+            conn.execute("UPDATE dorm_pairs SET cleaner1_id = ? WHERE dorm_id = ? AND cleaner1_id = ?;", (new_id, dorm_id, old_id))
+            conn.execute("UPDATE dorm_pairs SET cleaner2_id = ? WHERE dorm_id = ? AND cleaner2_id = ?;", (new_id, dorm_id, old_id))
+            conn.execute("UPDATE dorm_pairs SET cleaner3_id = ? WHERE dorm_id = ? AND cleaner3_id = ?;", (new_id, dorm_id, old_id))
+            conn.execute("UPDATE weeks SET cleaner1_id = ? WHERE dorm_id = ? AND cleaner1_id = ?;", (new_id, dorm_id, old_id))
+            conn.execute("UPDATE weeks SET cleaner2_id = ? WHERE dorm_id = ? AND cleaner2_id = ?;", (new_id, dorm_id, old_id))
+            conn.execute("UPDATE weeks SET cleaner3_id = ? WHERE dorm_id = ? AND cleaner3_id = ?;", (new_id, dorm_id, old_id))
+            conn.execute("UPDATE weeks SET approver_id = ? WHERE dorm_id = ? AND approver_id = ?;", (new_id, dorm_id, old_id))
+            conn.execute("UPDATE weeks SET photo_submitted_by = ? WHERE dorm_id = ? AND photo_submitted_by = ?;", (new_id, dorm_id, old_id))
+            conn.execute("UPDATE fines SET user_id = ? WHERE dorm_id = ? AND user_id = ?;", (new_id, dorm_id, old_id))
+        else:
+            cursor.execute("SELECT 1 FROM dorm_members WHERE user_id = ?", (new_id,))
+            new_in_members = cursor.fetchone()
+            cursor.execute("SELECT 1 FROM dorm_members WHERE user_id = ?", (old_id,))
+            old_in_members = cursor.fetchone()
 
-        if old_in_members and not new_in_members:
-            conn.execute("UPDATE dorm_members SET user_id = ? WHERE user_id = ?;", (new_id, old_id))
-        elif old_in_members and new_in_members:
-            conn.execute("DELETE FROM dorm_members WHERE user_id = ?;", (old_id,))
+            if old_in_members and not new_in_members:
+                conn.execute("UPDATE dorm_members SET user_id = ? WHERE user_id = ?;", (new_id, old_id))
+            elif old_in_members and new_in_members:
+                conn.execute("DELETE FROM dorm_members WHERE user_id = ?;", (old_id,))
+
+            conn.execute("UPDATE dorm_pairs SET cleaner1_id = ? WHERE cleaner1_id = ?;", (new_id, old_id))
+            conn.execute("UPDATE dorm_pairs SET cleaner2_id = ? WHERE cleaner2_id = ?;", (new_id, old_id))
+            conn.execute("UPDATE weeks SET cleaner1_id = ? WHERE cleaner1_id = ?;", (new_id, old_id))
+            conn.execute("UPDATE weeks SET cleaner2_id = ? WHERE cleaner2_id = ?;", (new_id, old_id))
+            conn.execute("UPDATE weeks SET approver_id = ? WHERE approver_id = ?;", (new_id, old_id))
+            conn.execute("UPDATE weeks SET photo_submitted_by = ? WHERE photo_submitted_by = ?;", (new_id, old_id))
+            conn.execute("UPDATE fines SET user_id = ? WHERE user_id = ?;", (new_id, old_id))
 
         cursor.execute("SELECT 1 FROM users WHERE user_id = ?", (new_id,))
         new_in_users = cursor.fetchone()
@@ -2146,17 +2151,10 @@ def _update_member_id_sync(old_id: int, new_id: int) -> None:
         elif old_in_users and new_in_users:
             conn.execute("DELETE FROM users WHERE user_id = ?;", (old_id,))
 
-        conn.execute("UPDATE dorm_pairs SET cleaner1_id = ? WHERE cleaner1_id = ?;", (new_id, old_id))
-        conn.execute("UPDATE dorm_pairs SET cleaner2_id = ? WHERE cleaner2_id = ?;", (new_id, old_id))
-        conn.execute("UPDATE weeks SET cleaner1_id = ? WHERE cleaner1_id = ?;", (new_id, old_id))
-        conn.execute("UPDATE weeks SET cleaner2_id = ? WHERE cleaner2_id = ?;", (new_id, old_id))
-        conn.execute("UPDATE weeks SET approver_id = ? WHERE approver_id = ?;", (new_id, old_id))
-        conn.execute("UPDATE weeks SET photo_submitted_by = ? WHERE photo_submitted_by = ?;", (new_id, old_id))
-        conn.execute("UPDATE fines SET user_id = ? WHERE user_id = ?;", (new_id, old_id))
         conn.commit()
 
-async def update_member_id_in_db(old_id: int, new_id: int) -> None:
-    await asyncio.to_thread(_update_member_id_sync, old_id, new_id)
+async def update_member_id_in_db(old_id: int, new_id: int, dorm_id: Optional[int] = None) -> None:
+    await asyncio.to_thread(_update_member_id_sync, old_id, new_id, dorm_id)
 
 # ---------------------------------------------------------------------------
 # Initial Dorm Seeding (Smooth Migration of Existing Setup)
@@ -2533,49 +2531,86 @@ async def add_ai_chat_message(
 ) -> None:
     await asyncio.to_thread(_add_ai_chat_message_sync, dorm_id, chat_id, user_id, user_name, role, content)
 
-def _get_recent_ai_chat_history_sync(chat_id: int, limit: int = 8) -> List[Dict[str, Any]]:
-    """Retrieve recent chat history for a chat in chronological order (oldest to newest)."""
+def _get_recent_ai_chat_history_sync(
+    chat_id: int,
+    limit: int = 8,
+    dorm_id: Optional[int] = None,
+) -> List[Dict[str, Any]]:
+    """Retrieve recent chat history for a chat strictly scoped to dorm_id when provided."""
     with _get_connection() as conn:
         cursor = conn.cursor()
-        cursor.execute("""
-            SELECT id, dorm_id, chat_id, user_id, user_name, role, content, created_at
-            FROM ai_chat_history
-            WHERE chat_id = ?
-            ORDER BY id DESC
-            LIMIT ?
-        """, (chat_id, limit))
+        if dorm_id is not None:
+            cursor.execute("""
+                SELECT id, dorm_id, chat_id, user_id, user_name, role, content, created_at
+                FROM ai_chat_history
+                WHERE chat_id = ? AND dorm_id = ?
+                ORDER BY id DESC
+                LIMIT ?
+            """, (chat_id, dorm_id, limit))
+        else:
+            cursor.execute("""
+                SELECT id, dorm_id, chat_id, user_id, user_name, role, content, created_at
+                FROM ai_chat_history
+                WHERE chat_id = ?
+                ORDER BY id DESC
+                LIMIT ?
+            """, (chat_id, limit))
         rows = cursor.fetchall()
         # Return in ascending chronological order
         return [dict(r) for r in reversed(rows)]
 
-async def get_recent_ai_chat_history(chat_id: int, limit: int = 8) -> List[Dict[str, Any]]:
-    return await asyncio.to_thread(_get_recent_ai_chat_history_sync, chat_id, limit)
+async def get_recent_ai_chat_history(
+    chat_id: int,
+    limit: int = 8,
+    dorm_id: Optional[int] = None,
+) -> List[Dict[str, Any]]:
+    return await asyncio.to_thread(_get_recent_ai_chat_history_sync, chat_id, limit, dorm_id)
 
-def _clear_ai_chat_history_sync(chat_id: int) -> int:
-    """Clear conversational memory for a specific chat."""
+def _clear_ai_chat_history_sync(chat_id: int, dorm_id: Optional[int] = None) -> int:
+    """Clear conversational memory for a specific chat (and dorm if scoped)."""
     with _get_connection() as conn:
         cursor = conn.cursor()
-        cursor.execute("DELETE FROM ai_chat_history WHERE chat_id = ?", (chat_id,))
+        if dorm_id is not None:
+            cursor.execute("DELETE FROM ai_chat_history WHERE chat_id = ? AND dorm_id = ?", (chat_id, dorm_id))
+        else:
+            cursor.execute("DELETE FROM ai_chat_history WHERE chat_id = ?", (chat_id,))
         conn.commit()
         return cursor.rowcount
 
-async def clear_ai_chat_history(chat_id: int) -> int:
-    return await asyncio.to_thread(_clear_ai_chat_history_sync, chat_id)
+async def clear_ai_chat_history(chat_id: int, dorm_id: Optional[int] = None) -> int:
+    return await asyncio.to_thread(_clear_ai_chat_history_sync, chat_id, dorm_id)
 
-def _get_user_recent_chat_history_sync(user_id: int, limit: int = 5) -> List[Dict[str, Any]]:
-    """Retrieve recent queries and topics from a specific user across dorm interactions."""
+def _get_user_recent_chat_history_sync(
+    user_id: int,
+    limit: int = 5,
+    dorm_id: Optional[int] = None,
+) -> List[Dict[str, Any]]:
+    """Retrieve recent queries from a specific user, strictly scoped to dorm_id when provided."""
     with _get_connection() as conn:
         cursor = conn.cursor()
-        cursor.execute("""
-            SELECT id, dorm_id, chat_id, user_name, content, created_at
-            FROM ai_chat_history
-            WHERE user_id = ? AND role = 'user'
-            ORDER BY id DESC
-            LIMIT ?
-        """, (user_id, limit))
+        if dorm_id is not None:
+            cursor.execute("""
+                SELECT id, dorm_id, chat_id, user_name, content, created_at
+                FROM ai_chat_history
+                WHERE user_id = ? AND dorm_id = ? AND role = 'user'
+                ORDER BY id DESC
+                LIMIT ?
+            """, (user_id, dorm_id, limit))
+        else:
+            cursor.execute("""
+                SELECT id, dorm_id, chat_id, user_name, content, created_at
+                FROM ai_chat_history
+                WHERE user_id = ? AND role = 'user'
+                ORDER BY id DESC
+                LIMIT ?
+            """, (user_id, limit))
         rows = cursor.fetchall()
         return [dict(r) for r in reversed(rows)]
 
-async def get_user_recent_chat_history(user_id: int, limit: int = 5) -> List[Dict[str, Any]]:
-    return await asyncio.to_thread(_get_user_recent_chat_history_sync, user_id, limit)
+async def get_user_recent_chat_history(
+    user_id: int,
+    limit: int = 5,
+    dorm_id: Optional[int] = None,
+) -> List[Dict[str, Any]]:
+    return await asyncio.to_thread(_get_user_recent_chat_history_sync, user_id, limit, dorm_id)
 

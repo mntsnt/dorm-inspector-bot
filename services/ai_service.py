@@ -153,8 +153,10 @@ async def build_dorm_context(dorm_id: int, user_id: Optional[int] = None) -> str
     members_by_id = {m["user_id"]: m["name"] for m in members}
     members_uname_by_id = {m["user_id"]: m["username"].lstrip("@") for m in members if m.get("username")}
 
-    # Ensure members from config fallback are included if DB hasn't populated them
-    if user_id and user_id not in members_by_id:
+    # Ensure members from config fallback are included only for the default dorm
+    default_gid = getattr(config, "DEFAULT_GROUP_ID", -1002378440774)
+    is_primary = dorm_id in (default_gid, getattr(config, "GROUP_ID", 0), 0)
+    if is_primary and user_id and user_id not in members_by_id:
         cfg_m = getattr(config, "MEMBERS_BY_ID", {}).get(user_id)
         if cfg_m:
             members_by_id[user_id] = cfg_m.name
@@ -1111,10 +1113,10 @@ async def ask_ai(
     default_gid = getattr(config, "DEFAULT_GROUP_ID", -1002378440774)
     target_chat_id = chat_id if chat_id is not None else dorm_id
 
-    # 1. Fetch conversational history memory for this specific chat
+    # 1. Fetch conversational history memory strictly scoped to this chat and dorm
     history: List[Dict[str, Any]] = []
     try:
-        history = await db.get_recent_ai_chat_history(target_chat_id, limit=8)
+        history = await db.get_recent_ai_chat_history(target_chat_id, limit=8, dorm_id=dorm_id)
     except Exception as e:
         logger.warning("Could not retrieve AI chat history: %s", e)
 

@@ -16,6 +16,15 @@ import db
 
 logger = logging.getLogger(__name__)
 
+def _is_dorm_admin(user_id: int, dorm: Optional[dict], dorm_id: int) -> bool:
+    """Only this dorm's admin can manage it (global ADMIN_ID only applies to the default dorm)."""
+    if dorm and user_id == dorm.get("admin_id"):
+        return True
+    default_gid = getattr(config, "DEFAULT_GROUP_ID", -1002378440774)
+    if dorm_id in (default_gid, getattr(config, "GROUP_ID", 0)) and user_id == getattr(config, "ADMIN_ID", 0):
+        return True
+    return False
+
 async def markpaid_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     """Admin command to clear unpaid fines for a member in a dorm."""
     user = update.effective_user
@@ -41,10 +50,7 @@ async def markpaid_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -
         return
 
     dorm = await db.get_dorm(target_dorm_id)
-    dorm_admin_id = dorm["admin_id"] if dorm else getattr(config, "ADMIN_ID", 0)
-
-    # Security check: User must be either this dorm's admin or global ADMIN_ID
-    if user.id != dorm_admin_id and user.id != getattr(config, "ADMIN_ID", 0):
+    if not dorm or not _is_dorm_admin(user.id, dorm, target_dorm_id):
         await update.effective_message.reply_text("Only the dorm admin can use this command.")
         return
 
@@ -139,11 +145,23 @@ async def setid_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -> N
     if not user:
         return
 
-    target_dorm_id = chat.id if chat.type in ("group", "supergroup") else getattr(config, "GROUP_ID", 0)
-    dorm = await db.get_dorm(target_dorm_id)
-    dorm_admin_id = dorm["admin_id"] if dorm else getattr(config, "ADMIN_ID", 0)
+    target_dorm_id: Optional[int] = None
+    if chat and chat.type in ("group", "supergroup"):
+        target_dorm_id = chat.id
+    else:
+        user_dorms = await db.get_user_dorms(user.id)
+        admin_dorms = [d for d in user_dorms if d.get("user_is_admin") == 1 or d.get("admin_id") == user.id]
+        if admin_dorms:
+            target_dorm_id = admin_dorms[0]["dorm_id"]
+        elif user.id == getattr(config, "ADMIN_ID", 0):
+            target_dorm_id = getattr(config, "GROUP_ID", 0)
 
-    if user.id != dorm_admin_id and user.id != getattr(config, "ADMIN_ID", 0):
+    if not target_dorm_id:
+        await update.effective_message.reply_text("Could not determine which dorm to update.")
+        return
+
+    dorm = await db.get_dorm(target_dorm_id)
+    if not dorm or not _is_dorm_admin(user.id, dorm, target_dorm_id):
         await update.effective_message.reply_text("Only the admin can use this command.")
         return
 
@@ -169,7 +187,7 @@ async def setid_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -> N
             if cm:
                 old_id = cm.user_id
                 config.update_member_id(cm.name, new_id)
-                await db.update_member_id_in_db(old_id=old_id, new_id=new_id)
+                await db.update_member_id_in_db(old_id=old_id, new_id=new_id, dorm_id=target_dorm_id)
                 await update.effective_message.reply_text(
                     f"Updated **{cm.name}**'s ID to `{new_id}` (was `{old_id}`).",
                     parse_mode=ParseMode.MARKDOWN
@@ -189,7 +207,7 @@ async def setid_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -> N
     old_id = member["user_id"]
     if target_dorm_id == getattr(config, "DEFAULT_GROUP_ID", -1002378440774):
         config.update_member_id(member["name"], new_id)
-    await db.update_member_id_in_db(old_id=old_id, new_id=new_id)
+    await db.update_member_id_in_db(old_id=old_id, new_id=new_id, dorm_id=target_dorm_id)
     await update.effective_message.reply_text(
         f"Updated **{member['name']}**'s ID to `{new_id}` (was `{old_id}`).",
         parse_mode=ParseMode.MARKDOWN
@@ -218,9 +236,7 @@ async def testgroup_command(update: Update, context: ContextTypes.DEFAULT_TYPE) 
         return
 
     dorm = await db.get_dorm(target_group_id)
-    dorm_admin_id = dorm["admin_id"] if dorm else getattr(config, "ADMIN_ID", 0)
-
-    if user.id != dorm_admin_id and user.id != getattr(config, "ADMIN_ID", 0):
+    if not dorm or not _is_dorm_admin(user.id, dorm, target_group_id):
         await update.effective_message.reply_text("Only the admin can use this command.")
         return
 
@@ -270,10 +286,7 @@ async def set_ai_key_command(update: Update, context: ContextTypes.DEFAULT_TYPE)
         return
 
     dorm = await db.get_dorm(target_dorm_id)
-    dorm_admin_id = dorm["admin_id"] if dorm else getattr(config, "ADMIN_ID", 0)
-
-    # Permission check: User must be this dorm's admin or global ADMIN_ID
-    if user.id != dorm_admin_id and user.id != getattr(config, "ADMIN_ID", 0):
+    if not dorm or not _is_dorm_admin(user.id, dorm, target_dorm_id):
         await message.reply_text("Only the dorm admin can configure the AI API key.")
         return
 
@@ -328,6 +341,7 @@ async def announce_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -
         return
 
     is_group = chat.type in ("group", "supergroup")
+    target_dorm_id: Optional[int] = None
     if is_group:
         target_dorm_id = chat.id
     else:
@@ -337,14 +351,13 @@ async def announce_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -
             target_dorm_id = admin_dorms[0]["dorm_id"]
         elif user.id == getattr(config, "ADMIN_ID", 0):
             target_dorm_id = getattr(config, "GROUP_ID", 0) or getattr(config, "DEFAULT_GROUP_ID", -1002378440774)
-        else:
-            target_dorm_id = getattr(config, "DEFAULT_GROUP_ID", -1002378440774)
+
+    if not target_dorm_id:
+        await update.effective_message.reply_text("Only the dorm admin can use this command.")
+        return
 
     dorm = await db.get_dorm(target_dorm_id)
-    dorm_admin_id = dorm["admin_id"] if dorm else getattr(config, "ADMIN_ID", 0)
-
-    # Permission check
-    if user.id != dorm_admin_id and user.id != getattr(config, "ADMIN_ID", 0):
+    if not dorm or not _is_dorm_admin(user.id, dorm, target_dorm_id):
         await update.effective_message.reply_text("Only the dorm admin can use this command.")
         return
 

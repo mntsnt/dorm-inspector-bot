@@ -308,5 +308,95 @@ class TestTenantIsolation(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(d_id2, 0)
         self.assertEqual(w_start2, "")
 
+    async def test_dorm_codes_do_not_expose_guessable_aliases_or_raw_ids(self):
+        """Guessable strings and raw numeric Telegram IDs cannot expose another dorm's data."""
+        from httpx import ASGITransport, AsyncClient
+        import web
+
+        for guess in ("DEFAULT", "DORM-101", "101", "ACTIVE", "MAIN", "PRIMARY", str(self.dorm_b_id)):
+            self.assertIsNone(await db.get_dorm_by_code(guess), f"Guessable code '{guess}' must not resolve a dorm")
+
+        transport = ASGITransport(app=web.app)
+        async with AsyncClient(transport=transport, base_url="http://test") as client:
+            resp_raw_id = await client.get(f"/api/dorms/{self.dorm_b_id}")
+            self.assertEqual(resp_raw_id.status_code, 404)
+
+            resp_code_id = await client.get(f"/api/dorms/code/{self.dorm_b_id}")
+            self.assertEqual(resp_code_id.status_code, 404)
+
+            dorm_b = await db.get_dorm(self.dorm_b_id)
+            resp_secret = await client.get(f"/api/dorms/code/{dorm_b['dorm_code']}")
+            self.assertEqual(resp_secret.status_code, 200)
+            self.assertEqual(resp_secret.json()["dorm_name"], "Hawassa Block 3 Room 4")
+
+            # Verify dashboard HTML does not auto-fallback to loadDefaultDorm on wrong code
+            html_resp = await client.get("/")
+            self.assertNotIn("Loaded active dorm instead", html_resp.text)
+
+    async def test_global_admin_and_outsiders_cannot_access_other_dorm(self):
+        """Default dorm ADMIN_ID and non-members cannot read /code, /roast, /inspector, or run /pay in Dorm B."""
+        from handlers import ai_chat
+
+        for actor_id in (getattr(config, "ADMIN_ID", 6163528558), 999888777):
+            up = MagicMock()
+            up.effective_user.id = actor_id
+            up.effective_user.first_name = "Outsider"
+            up.effective_chat.type = "group"
+            up.effective_chat.id = self.dorm_b_id
+            up.effective_message.reply_text = AsyncMock()
+            ctx = MagicMock()
+            ctx.args = []
+
+            await commands.dorm_code_command(up, ctx)
+            self.assertIn("not a member", up.effective_message.reply_text.call_args[0][0])
+
+            up.effective_message.reply_text.reset_mock()
+            await commands.roast_command(up, ctx)
+            self.assertIn("not a member", up.effective_message.reply_text.call_args[0][0])
+
+            up.effective_message.reply_text.reset_mock()
+            ctx.args = ["who cleans?"]
+            await ai_chat.inspector_command(up, ctx)
+            self.assertIn("not a member", up.effective_message.reply_text.call_args[0][0])
+
+            up.effective_message.reply_text.reset_mock()
+            ctx.args = ["AdminB"]
+            await admin.markpaid_command(up, ctx)
+            self.assertIn("Only the dorm admin", up.effective_message.reply_text.call_args[0][0])
+
+    async def test_ai_chat_history_isolated_by_dorm_and_no_default_status_leak(self):
+        """AI DM chat history is strictly isolated per dorm, and unlinked users cannot view default dorm AI status."""
+        from handlers import ai_chat
+
+        shared_uid = 888111222
+        await db.add_ai_chat_message(self.dorm_a_id, shared_uid, shared_uid, "Student", "user", "Dorm A secret note")
+        await db.add_ai_chat_message(self.dorm_b_id, shared_uid, shared_uid, "Student", "user", "Dorm B question")
+
+        hist_b = await db.get_recent_ai_chat_history(shared_uid, limit=10, dorm_id=self.dorm_b_id)
+        self.assertEqual(len(hist_b), 1)
+        self.assertEqual(hist_b[0]["content"], "Dorm B question")
+
+        up = MagicMock()
+        up.effective_user.id = 999777666
+        up.effective_chat.id = 999777666
+        up.effective_chat.type = "private"
+        up.effective_message.reply_text = AsyncMock()
+        await ai_chat.ai_status_command(up, MagicMock())
+        reply = up.effective_message.reply_text.call_args[0][0]
+        self.assertIn("No active dorm found", reply)
+        self.assertNotIn("Default Dorm", reply)
+
+    async def test_setup_back_callback_blocked_for_other_dorm_user(self):
+        """A user from Dorm B cannot trigger setup_back_ for Dorm A."""
+        up = MagicMock()
+        up.callback_query.data = f"setup_back_{self.dorm_b_id}"
+        up.callback_query.from_user.id = self.dorm_a_member_id
+        up.callback_query.answer = AsyncMock()
+        up.callback_query.edit_message_text = AsyncMock()
+        await setup.setup_back_callback(up, MagicMock())
+        self.assertTrue(up.callback_query.answer.called)
+        self.assertIn("Only the dorm admin", up.callback_query.answer.call_args[0][0])
+        up.callback_query.edit_message_text.assert_not_called()
+
 if __name__ == "__main__":
     unittest.main()

@@ -134,6 +134,9 @@ async def _get_review_context(
     dorm = await db.get_dorm_by_code(dorm_code)
     if not dorm:
         raise HTTPException(status_code=404, detail="Dorm not found.")
+    member = await db.get_dorm_member(dorm["dorm_id"], user_id)
+    if not member:
+        raise HTTPException(status_code=403, detail="Only members of this dorm can review this photo.")
     pairs = await db.get_dorm_pairs(dorm["dorm_id"])
     members = await db.get_dorm_members(dorm["dorm_id"])
     members_by_id = {member["user_id"]: member["name"] for member in members}
@@ -305,37 +308,26 @@ async def list_active_dorms(request: Request) -> Any:
 
 @app.get("/api/dorms/default", response_class=JSONResponse)
 async def get_default_dorm() -> Dict[str, Any]:
-    """Retrieve detailed live metrics for the default / primary active dorm."""
+    """Retrieve detailed live metrics for the default dorm only (never falls back to other dorms)."""
     default_gid = getattr(config, "DEFAULT_GROUP_ID", -1002378440774)
     dorm = await db.get_dorm(default_gid)
     if not dorm:
-        active_dorms = await db.get_all_active_dorms()
-        if active_dorms:
-            dorm = active_dorms[0]
-    if not dorm:
-        dorm = await db.get_dorm_by_code("DEFAULT")
-    if not dorm:
-        raise HTTPException(status_code=404, detail="No active dorm found in system")
+        raise HTTPException(status_code=404, detail="Default dorm not found in system")
     return await get_dorm_detail(str(dorm["dorm_id"]))
 
 @app.get("/api/dorms/{dorm_identifier}", response_class=JSONResponse)
 async def get_dorm_detail(dorm_identifier: str) -> Dict[str, Any]:
-    """Detailed live metrics for a specific dorm by ID or dorm code."""
+    """Detailed live metrics for a dorm by its private dorm_code (or default dorm ID)."""
     dorm = None
     clean_id = dorm_identifier.strip()
-    if clean_id.lower() in ("default", "active", "main", "primary"):
-        default_gid = getattr(config, "DEFAULT_GROUP_ID", -1002378440774)
+    default_gid = getattr(config, "DEFAULT_GROUP_ID", -1002378440774)
+    if clean_id.lower() == "default":
         dorm = await db.get_dorm(default_gid)
-        if not dorm:
-            active_dorms = await db.get_all_active_dorms()
-            if active_dorms:
-                dorm = active_dorms[0]
-        if not dorm:
-            dorm = await db.get_dorm_by_code("DEFAULT")
     else:
         try:
             dorm_int = int(clean_id)
-            dorm = await db.get_dorm(dorm_int)
+            if dorm_int == default_gid:
+                dorm = await db.get_dorm(dorm_int)
         except ValueError:
             pass
 
@@ -496,7 +488,7 @@ async def get_dorm_by_code_endpoint(dorm_code: str) -> Dict[str, Any]:
     dorm = await db.get_dorm_by_code(clean_code)
     if not dorm:
         raise HTTPException(status_code=404, detail=f"Dorm with code '{dorm_code}' not found")
-    return await get_dorm_detail(str(dorm["dorm_id"]))
+    return await get_dorm_detail(dorm["dorm_code"])
 
 @app.get("/api/auth/config", response_class=JSONResponse)
 async def get_dashboard_auth_config() -> Dict[str, str]:
@@ -1300,16 +1292,7 @@ DASHBOARD_HTML = """<!DOCTYPE html>
       try {
         clearCodeError();
         const res = await fetch('/api/dorms/default');
-        if (!res.ok) {
-          const resDef = await fetch('/api/dorms/code/DEFAULT');
-          if (!resDef.ok) return false;
-          const data = await resDef.json();
-          currentDormData = data;
-          activeDormId = data.dorm_id;
-          if (data.dorm_code) localStorage.setItem('saved_dorm_code', data.dorm_code);
-          applyDormDetails(data);
-          return true;
-        }
+        if (!res.ok) return false;
         const data = await res.json();
         currentDormData = data;
         activeDormId = data.dorm_id;
@@ -1816,34 +1799,18 @@ DASHBOARD_HTML = """<!DOCTYPE html>
           if (loaded) {
             if (!userOpenedModal) closePortalModal();
           } else {
-            // Dorm code in URL not found - try localStorage or default dorm fallback
-            const savedCode = localStorage.getItem('saved_dorm_code');
-            let recovered = false;
-            if (savedCode && savedCode.toUpperCase() !== urlCode.toUpperCase()) {
-              recovered = await loadDormByCode(savedCode);
-            }
-            if (!recovered) {
-              recovered = await loadDefaultDorm();
-            }
-            if (recovered) {
-              if (!userOpenedModal) closePortalModal();
-              showCodeError(`Dorm code '${urlCode}' was not found. Loaded active dorm instead.`);
-            } else {
-              openPortalModal();
-              showCodeError(`Dorm code '${urlCode}' not found. Please verify with /code in Telegram.`);
-            }
+            // Never leak another dorm or default dorm when a specific dorm code is invalid
+            openPortalModal();
+            showCodeError(`Dorm code '${urlCode}' not found. Please verify with /code in Telegram.`);
           }
         } else {
           // Direct visit without ?code= in URL:
-          // 1. Try previously saved dorm code from localStorage
+          // Only auto-restore the user's previously entered dorm code from localStorage.
           const savedCode = localStorage.getItem('saved_dorm_code');
           let loaded = false;
           if (savedCode) {
             loaded = await loadDormByCode(savedCode);
-          }
-          // 2. If no saved code or loading failed, load the default active dorm
-          if (!loaded) {
-            loaded = await loadDefaultDorm();
+            if (!loaded) localStorage.removeItem('saved_dorm_code');
           }
           if (loaded) {
             if (!userOpenedModal) closePortalModal();

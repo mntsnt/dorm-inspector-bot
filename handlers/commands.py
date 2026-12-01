@@ -38,15 +38,19 @@ logger = logging.getLogger(__name__)
 
 async def check_member_permission(user_id: int, dorm_id: Optional[int] = None) -> bool:
     """Return True if user is a registered member of the target dorm (or any active dorm if dorm_id is None)."""
-    if user_id == getattr(config, "ADMIN_ID", 6163528558):
-        return True
+    default_gid = getattr(config, "DEFAULT_GROUP_ID", -1002378440774)
     if dorm_id:
         member = await db.get_dorm_member(dorm_id, user_id)
-        return member is not None
+        if member is not None:
+            return True
+        if dorm_id == default_gid and user_id == getattr(config, "ADMIN_ID", 6163528558):
+            return True
+        return False
+    if user_id == getattr(config, "ADMIN_ID", 6163528558):
+        return True
     user_dorms = await db.get_user_dorms(user_id)
     if user_dorms:
         return True
-    default_gid = getattr(config, "DEFAULT_GROUP_ID", -1002378440774)
     if config.is_member(user_id):
         member = await db.get_dorm_member(default_gid, user_id)
         return member is not None
@@ -862,7 +866,10 @@ async def start_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -> N
 
     if chat.type == "private":
         target_dorm = await _resolve_user_dorm(user.id)
-        dorm_id = target_dorm["dorm_id"] if target_dorm else getattr(config, "GROUP_ID", 0)
+        if not target_dorm:
+            await reject_non_member(update)
+            return
+        dorm_id = target_dorm["dorm_id"]
 
         # Look up member name from DB
         db_member = await db.get_dorm_member(dorm_id, user.id)
@@ -1206,6 +1213,9 @@ async def roast_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -> N
     if not dorm:
         await update.effective_message.reply_text("🧼 No active dorm schedule found.")
         return
+    if is_group and not await check_member_permission(user.id, dorm_id=dorm["dorm_id"]):
+        await update.effective_message.reply_text("You are not a member of this dorm.")
+        return
 
     try:
         from telegram.constants import ChatAction
@@ -1498,6 +1508,9 @@ async def dorm_code_command(update: Update, context: ContextTypes.DEFAULT_TYPE) 
     if not dorm:
         await msg.reply_text("You are not part of an active dorm. Use /setup to configure one.")
         return
+    if is_group and not await check_member_permission(user.id, dorm_id=dorm["dorm_id"]):
+        await msg.reply_text("You are not a member of this dorm.")
+        return
 
     code = dorm.get("dorm_code") or "DORM-101"
     dash_base = getattr(config, "DASHBOARD_URL", "https://inspector.app.aletcloud.com").rstrip("/")
@@ -1530,8 +1543,13 @@ async def set_dorm_code_command(update: Update, context: ContextTypes.DEFAULT_TY
         return
 
     target_dorm_id = dorm["dorm_id"]
-    dorm_admin_id = dorm.get("admin_id") or getattr(config, "ADMIN_ID", 0)
-    if user.id != dorm_admin_id and user.id != getattr(config, "ADMIN_ID", 0):
+    dorm_admin_id = dorm.get("admin_id")
+    default_gid = getattr(config, "DEFAULT_GROUP_ID", -1002378440774)
+    is_default_global_admin = (
+        target_dorm_id in (default_gid, getattr(config, "GROUP_ID", 0))
+        and user.id == getattr(config, "ADMIN_ID", 0)
+    )
+    if user.id != dorm_admin_id and not is_default_global_admin:
         await msg.reply_text("Only the dorm admin can change the dorm code.")
         return
 
