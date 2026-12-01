@@ -239,6 +239,52 @@ class TestWebStatusDashboard(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(response.status_code, 404)
         response2 = await self.client.get("/api/dorms/INVALID-CODE-XYZ")
         self.assertEqual(response2.status_code, 404)
+        events_404 = await self.client.get("/api/dorms/code/INVALID-CODE-XYZ/events")
+        self.assertEqual(events_404.status_code, 404)
+
+    async def test_dashboard_instant_approval_broadcast_and_nocache(self):
+        """Approving notifies live SSE subscribers immediately and dashboard serves no-store headers."""
+        import asyncio
+        dorm_id = config.DEFAULT_GROUP_ID
+        dorm = await db.get_dorm(dorm_id)
+        pairs = await db.get_dorm_pairs(dorm_id)
+        members = await db.get_dorm_members(dorm_id)
+        m_map = {m["user_id"]: m["name"] for m in members}
+
+        from scheduler import get_dorm_week_info
+        with patch("config.get_current_date", return_value=date(2026, 11, 24)):
+            week_info = get_dorm_week_info(dorm, pairs, m_map)
+            await db.ensure_active_week(dorm, pairs, members, week_info)
+            await db.submit_photo(week_info.week_start, "proof_live_1", week_info.cleaner1_id, dorm_id=dorm_id)
+
+            loop = asyncio.get_running_loop()
+            queue: asyncio.Queue = asyncio.Queue()
+            entry = (loop, queue)
+            with web._sse_lock:
+                web._dorm_sse_subscribers.setdefault(dorm_id, set()).add(entry)
+            try:
+                reward = await db.approve_week_and_award_tokens(
+                    week_info.week_start,
+                    dorm_id=dorm_id,
+                    rating=5,
+                    review_text="Spotless!"
+                )
+                self.assertIsNotNone(reward)
+                signal = await asyncio.wait_for(queue.get(), timeout=1.0)
+                self.assertEqual(signal, "updated")
+            finally:
+                with web._sse_lock:
+                    web._dorm_sse_subscribers.get(dorm_id, set()).discard(entry)
+
+            res = await self.client.get(f"/api/dorms/code/{dorm['dorm_code']}")
+            self.assertEqual(res.status_code, 200)
+            self.assertIn("no-store", res.headers.get("cache-control", ""))
+            self.assertEqual(res.json()["current_week"]["status_code"], "completed")
+
+        html_resp = await self.client.get("/")
+        self.assertIn("no-store", html_resp.headers.get("cache-control", ""))
+        self.assertIn("subscribeDormEvents", html_resp.text)
+        self.assertIn("EventSource", html_resp.text)
 
 if __name__ == "__main__":
     unittest.main()

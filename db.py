@@ -14,7 +14,8 @@ import random
 import re
 import sqlite3
 import sys
-from typing import Any, Dict, List, Optional, Tuple, Union
+import threading
+from typing import Any, Callable, Dict, List, Optional, Set, Tuple, Union
 
 import config
 
@@ -24,6 +25,29 @@ DB_PATH = config.DB_PATH
 
 _pg_pool: Optional[Any] = None
 _pg_checked: bool = False
+_dorm_change_listeners_lock = threading.Lock()
+_dorm_change_listeners: Set[Callable[[int], None]] = set()
+
+def register_dorm_change_listener(listener: Callable[[int], None]) -> None:
+    """Register a synchronous callback invoked when a dorm's duty/financial state changes."""
+    with _dorm_change_listeners_lock:
+        _dorm_change_listeners.add(listener)
+
+def unregister_dorm_change_listener(listener: Callable[[int], None]) -> None:
+    """Unregister a previously registered dorm change callback."""
+    with _dorm_change_listeners_lock:
+        _dorm_change_listeners.discard(listener)
+
+def notify_dorm_change(dorm_id: Optional[int]) -> None:
+    """Notify all listeners that the specified dorm's state changed."""
+    resolved_id = _resolve_dorm_id(dorm_id)
+    with _dorm_change_listeners_lock:
+        listeners = list(_dorm_change_listeners)
+    for listener in listeners:
+        try:
+            listener(resolved_id)
+        except Exception as exc:
+            logger.debug("Dorm change listener error: %s", exc)
 
 def is_postgres() -> bool:
     """Return True if PostgreSQL is configured via DATABASE_URL and reachable."""
@@ -1239,7 +1263,10 @@ def _set_week_approver_sync(week_start: str, approver_id: int, dorm_id: int = 0)
 async def set_week_approver(week_start: str, approver_id: int, dorm_id: Optional[int] = None) -> bool:
     """Assign or update the approver for an existing week record."""
     resolved_id = _resolve_dorm_id(dorm_id)
-    return await asyncio.to_thread(_set_week_approver_sync, week_start, approver_id, resolved_id)
+    updated = await asyncio.to_thread(_set_week_approver_sync, week_start, approver_id, resolved_id)
+    if updated:
+        notify_dorm_change(resolved_id)
+    return updated
 
 async def ensure_active_week(
     dorm: Optional[Dict[str, Any]],
@@ -1460,7 +1487,10 @@ async def mark_done_reported(
     user_id: Optional[int] = None
 ) -> bool:
     resolved_id = _resolve_dorm_id(dorm_id)
-    return await asyncio.to_thread(_mark_done_reported_sync, week_start, resolved_id, user_id)
+    ok = await asyncio.to_thread(_mark_done_reported_sync, week_start, resolved_id, user_id)
+    if ok:
+        notify_dorm_change(resolved_id)
+    return ok
 
 def _submit_photo_sync(week_start: str, file_id: str, user_id: int, dorm_id: int = 0) -> bool:
     now_iso = config.get_current_time().isoformat()
@@ -1489,7 +1519,10 @@ def _submit_photo_sync(week_start: str, file_id: str, user_id: int, dorm_id: int
 
 async def submit_photo(week_start: str, file_id: str, user_id: int, dorm_id: Optional[int] = None) -> bool:
     resolved_id = _resolve_dorm_id(dorm_id)
-    return await asyncio.to_thread(_submit_photo_sync, week_start, file_id, user_id, resolved_id)
+    ok = await asyncio.to_thread(_submit_photo_sync, week_start, file_id, user_id, resolved_id)
+    if ok:
+        notify_dorm_change(resolved_id)
+    return ok
 
 def _resubmit_pending_photo_sync(week_start: str, file_id: str, user_id: int, dorm_id: int = 0) -> bool:
     """Update the pending proof photo when the same submitter re-sends it before review."""
@@ -1517,7 +1550,10 @@ def _resubmit_pending_photo_sync(week_start: str, file_id: str, user_id: int, do
 
 async def resubmit_pending_photo(week_start: str, file_id: str, user_id: int, dorm_id: Optional[int] = None) -> bool:
     resolved_id = _resolve_dorm_id(dorm_id)
-    return await asyncio.to_thread(_resubmit_pending_photo_sync, week_start, file_id, user_id, resolved_id)
+    ok = await asyncio.to_thread(_resubmit_pending_photo_sync, week_start, file_id, user_id, resolved_id)
+    if ok:
+        notify_dorm_change(resolved_id)
+    return ok
 
 def _update_photo_status_sync(
     week_start: str,
@@ -1565,6 +1601,7 @@ async def update_photo_status(
 ) -> None:
     resolved_id = _resolve_dorm_id(dorm_id)
     await asyncio.to_thread(_update_photo_status_sync, week_start, status, final_status, resolved_id, rating, review_text)
+    notify_dorm_change(resolved_id)
 
 def _early_cleaning_bonus(week_start: str, cleaned_at: Optional[str]) -> int:
     if not cleaned_at:
@@ -1676,7 +1713,7 @@ async def approve_week_and_award_tokens(
 ) -> Optional[Dict[str, int]]:
     """Approve a submitted photo and award rewards exactly once in one transaction."""
     resolved_id = _resolve_dorm_id(dorm_id)
-    return await asyncio.to_thread(
+    reward = await asyncio.to_thread(
         _approve_week_and_award_tokens_sync,
         week_start,
         resolved_id,
@@ -1684,6 +1721,9 @@ async def approve_week_and_award_tokens(
         review_text,
         award_approver_bonus
     )
+    if reward is not None:
+        notify_dorm_change(resolved_id)
+    return reward
 
 def _reject_week_photo_sync(week_start: str, dorm_id: int) -> bool:
     default_gid = getattr(config, "DEFAULT_GROUP_ID", -1002378440774)
@@ -1705,7 +1745,10 @@ def _reject_week_photo_sync(week_start: str, dorm_id: int) -> bool:
 async def reject_week_photo(week_start: str, dorm_id: int) -> bool:
     """Reject a currently submitted photo once, only while the week remains open."""
     resolved_id = _resolve_dorm_id(dorm_id)
-    return await asyncio.to_thread(_reject_week_photo_sync, week_start, resolved_id)
+    ok = await asyncio.to_thread(_reject_week_photo_sync, week_start, resolved_id)
+    if ok:
+        notify_dorm_change(resolved_id)
+    return ok
 
 def _set_check_sent_sync(week_start: str, timeout_deadline_iso: str, dorm_id: int = 0) -> None:
     with _get_connection() as conn:
@@ -1787,6 +1830,7 @@ async def record_approver_decision(
 ) -> None:
     resolved_id = _resolve_dorm_id(dorm_id)
     await asyncio.to_thread(_record_approver_decision_sync, week_start, decision, final_status, resolved_id, rating, review_text)
+    notify_dorm_change(resolved_id)
 
 def _mark_timeout_processed_sync(week_start: str, decision: str, final_status: str, dorm_id: int = 0) -> None:
     now_iso = config.get_current_time().isoformat()
@@ -1948,7 +1992,10 @@ async def finalize_week_fined(
 ) -> Optional[Dict[str, Any]]:
     """Atomically close an unapproved week and record its fines once."""
     resolved_id = _resolve_dorm_id(dorm_id)
-    return await asyncio.to_thread(_finalize_week_fined_sync, week_start, resolved_id, fine_total)
+    outcome = await asyncio.to_thread(_finalize_week_fined_sync, week_start, resolved_id, fine_total)
+    if outcome is not None:
+        notify_dorm_change(resolved_id)
+    return outcome
 
 async def create_fines_for_week(
     week_start: str,
@@ -2019,7 +2066,10 @@ def _mark_fines_paid_sync(user_id: int, admin_id: int, dorm_id: int = 0) -> int:
 
 async def mark_fines_paid(user_id: int, admin_id: int, dorm_id: Optional[int] = None) -> int:
     resolved_id = _resolve_dorm_id(dorm_id)
-    return await asyncio.to_thread(_mark_fines_paid_sync, user_id, admin_id, resolved_id)
+    count = await asyncio.to_thread(_mark_fines_paid_sync, user_id, admin_id, resolved_id)
+    if count:
+        notify_dorm_change(resolved_id)
+    return count
 
 def _get_user_unpaid_total_sync(user_id: int, dorm_id: int = 0) -> int:
     with _get_connection() as conn:
@@ -2106,7 +2156,9 @@ def _add_tsidat_tokens_sync(dorm_id: int, user_id: int, amount: int) -> int:
 
 async def add_tsidat_tokens(dorm_id: int, user_id: int, amount: int) -> int:
     resolved_id = _resolve_dorm_id(dorm_id)
-    return await asyncio.to_thread(_add_tsidat_tokens_sync, resolved_id, user_id, amount)
+    bal = await asyncio.to_thread(_add_tsidat_tokens_sync, resolved_id, user_id, amount)
+    notify_dorm_change(resolved_id)
+    return bal
 
 def _get_tsidat_balance_sync(dorm_id: int, user_id: int) -> int:
     """Get the current Tsidat token balance for a member."""
@@ -2582,7 +2634,12 @@ def _execute_swap_sync(swap_id: int) -> Tuple[bool, str]:
         return True, "Swap completed successfully."
 
 async def execute_swap(swap_id: int) -> Tuple[bool, str]:
-    return await asyncio.to_thread(_execute_swap_sync, swap_id)
+    ok, msg = await asyncio.to_thread(_execute_swap_sync, swap_id)
+    if ok:
+        req = await get_swap_request(swap_id)
+        if req:
+            notify_dorm_change(req.get("dorm_id"))
+    return ok, msg
 
 def _decline_swap_sync(swap_id: int) -> bool:
     with _get_connection() as conn:

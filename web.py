@@ -4,6 +4,7 @@ FastAPI-based single-page application and REST API showing real-time bot status,
 active dorms, cleaning duties, inspection photo approvals, token leaderboards, and fines.
 """
 
+import asyncio
 import base64
 import binascii
 from datetime import datetime, timezone
@@ -13,14 +14,15 @@ import json
 import logging
 import os
 import sys
+import threading
 import time
 from types import SimpleNamespace
-from typing import Any, Dict, List, Optional
+from typing import Any, Dict, List, Optional, Set, Tuple
 from urllib.parse import urlsplit
 
 import httpx
 from fastapi import FastAPI, HTTPException, Request, Response
-from fastapi.responses import HTMLResponse, JSONResponse, RedirectResponse
+from fastapi.responses import HTMLResponse, JSONResponse, RedirectResponse, StreamingResponse
 from pydantic import BaseModel, Field
 import uvicorn
 
@@ -32,6 +34,21 @@ logger = logging.getLogger("DormInspectorWeb")
 
 START_TIME = time.time()
 
+_sse_lock = threading.Lock()
+_dorm_sse_subscribers: Dict[int, Set[Tuple[asyncio.AbstractEventLoop, asyncio.Queue]]] = {}
+
+def _broadcast_dorm_update(dorm_id: int) -> None:
+    """Thread-safe wake-up for all active SSE subscribers watching dorm_id."""
+    with _sse_lock:
+        targets = list(_dorm_sse_subscribers.get(dorm_id, ()))
+    for loop, queue in targets:
+        try:
+            loop.call_soon_threadsafe(queue.put_nowait, "updated")
+        except Exception:
+            pass
+
+db.register_dorm_change_listener(_broadcast_dorm_update)
+
 app = FastAPI(
     title="Dorm Inspector Bot Status Dashboard",
     description="Real-time multi-tenant monitoring dashboard for Dorm Inspector Bot",
@@ -39,6 +56,16 @@ app = FastAPI(
     docs_url=None,
     redoc_url=None
 )
+
+@app.middleware("http")
+async def prevent_stale_dashboard_cache(request: Request, call_next):
+    """Ensure API endpoints and dashboard HTML are never cached by browsers or proxies."""
+    response = await call_next(request)
+    if request.url.path.startswith("/api/") or request.url.path in ("/", "/dashboard"):
+        if "cache-control" not in response.headers:
+            response.headers["Cache-Control"] = "no-store, no-cache, must-revalidate, max-age=0"
+            response.headers["Pragma"] = "no-cache"
+    return response
 
 AUTH_COOKIE_NAME = "dorm_dashboard_session"
 TELEGRAM_LOGIN_MAX_AGE_SECONDS = 300
@@ -272,7 +299,7 @@ async def list_active_dorms(request: Request) -> Any:
             if week_record:
                 f_status = week_record.get("final_status", "pending")
                 p_status = week_record.get("photo_status", "none")
-                if f_status == "completed":
+                if f_status == "completed" or p_status == "approved":
                     cleaned_at = config.format_local_datetime(
                         week_record.get("done_reported_at") or week_record.get("photo_submitted_at")
                     )
@@ -286,8 +313,6 @@ async def list_active_dorms(request: Request) -> Any:
                         week_record.get("done_reported_at") or week_record.get("photo_submitted_at")
                     )
                     duty_status = f"Cleaned at {cleaned_at} • Photo Review Pending" if cleaned_at else "Photo Review Pending"
-                elif p_status == "approved":
-                    duty_status = "Photo Approved"
 
         results.append({
             "dorm_id": d_id,
@@ -369,7 +394,7 @@ async def get_dorm_detail(dorm_identifier: str) -> Dict[str, Any]:
             cleaned_at = config.format_local_datetime(
                 week_record.get("done_reported_at") or week_record.get("photo_submitted_at")
             )
-            if f_status == "completed":
+            if f_status == "completed" or p_status == "approved":
                 rating = week_record.get("rating", 5)
                 when = f" • Cleaned at {cleaned_at}" if cleaned_at else ""
                 bonus = week_record.get("early_bonus", 0)
@@ -493,6 +518,52 @@ async def get_dorm_by_code_endpoint(dorm_code: str) -> Dict[str, Any]:
     if not dorm:
         raise HTTPException(status_code=404, detail=f"Dorm with code '{dorm_code}' not found")
     return await get_dorm_detail(dorm["dorm_code"])
+
+@app.get("/api/dorms/code/{dorm_code}/events")
+async def stream_dorm_events(dorm_code: str, request: Request) -> StreamingResponse:
+    """Server-Sent Events stream pushing immediate updates when a dorm's status changes."""
+    raw = (dorm_code or "").replace("`", "").replace("'", "").replace('"', '').replace("#", "").strip()
+    clean_code = raw.upper()
+    if not clean_code:
+        raise HTTPException(status_code=400, detail="Dorm code cannot be empty")
+    dorm = await db.get_dorm_by_code(clean_code)
+    if not dorm:
+        raise HTTPException(status_code=404, detail=f"Dorm with code '{dorm_code}' not found")
+    dorm_id = dorm["dorm_id"]
+
+    async def event_stream():
+        loop = asyncio.get_running_loop()
+        queue: asyncio.Queue = asyncio.Queue()
+        entry = (loop, queue)
+        with _sse_lock:
+            _dorm_sse_subscribers.setdefault(dorm_id, set()).add(entry)
+        try:
+            yield "retry: 3000\nevent: connected\ndata: {\"ok\": true}\n\n"
+            while True:
+                if await request.is_disconnected():
+                    break
+                try:
+                    await asyncio.wait_for(queue.get(), timeout=25.0)
+                    yield f"event: dorm_updated\ndata: {json.dumps({'dorm_id': dorm_id})}\n\n"
+                except asyncio.TimeoutError:
+                    yield ": keepalive\n\n"
+        finally:
+            with _sse_lock:
+                subs = _dorm_sse_subscribers.get(dorm_id)
+                if subs:
+                    subs.discard(entry)
+                    if not subs:
+                        _dorm_sse_subscribers.pop(dorm_id, None)
+
+    return StreamingResponse(
+        event_stream(),
+        media_type="text/event-stream",
+        headers={
+            "Cache-Control": "no-cache, no-store",
+            "X-Accel-Buffering": "no",
+            "Connection": "keep-alive",
+        },
+    )
 
 @app.get("/api/auth/config", response_class=JSONResponse)
 async def get_dashboard_auth_config() -> Dict[str, str]:
@@ -1291,16 +1362,45 @@ DASHBOARD_HTML = """<!DOCTYPE html>
       }
     }
 
+    // --- Real-Time SSE Subscription ---
+    let dormEventSource = null;
+    let subscribedDormCode = null;
+    let isFetchingDashboard = false;
+
+    function subscribeDormEvents(dormCode) {
+      const cleanCode = (dormCode || '').trim().toUpperCase();
+      if (!cleanCode || typeof EventSource === 'undefined') return;
+      if (subscribedDormCode === cleanCode && dormEventSource && dormEventSource.readyState !== EventSource.CLOSED) {
+        return;
+      }
+      if (dormEventSource) {
+        try { dormEventSource.close(); } catch (e) {}
+        dormEventSource = null;
+      }
+      subscribedDormCode = cleanCode;
+      try {
+        dormEventSource = new EventSource(`/api/dorms/code/${encodeURIComponent(cleanCode)}/events`);
+        dormEventSource.addEventListener('dorm_updated', () => {
+          fetchDashboardData();
+        });
+      } catch (e) {
+        console.warn('SSE unavailable, using live polling fallback:', e);
+      }
+    }
+
     // --- Load Default Dorm ---
     async function loadDefaultDorm() {
       try {
         clearCodeError();
-        const res = await fetch('/api/dorms/default');
+        const res = await fetch('/api/dorms/default', { cache: 'no-store' });
         if (!res.ok) return false;
         const data = await res.json();
         currentDormData = data;
         activeDormId = data.dorm_id;
-        if (data.dorm_code) localStorage.setItem('saved_dorm_code', data.dorm_code);
+        if (data.dorm_code) {
+          localStorage.setItem('saved_dorm_code', data.dorm_code);
+          subscribeDormEvents(data.dorm_code);
+        }
         applyDormDetails(data);
         return true;
       } catch (e) {
@@ -1316,7 +1416,7 @@ DASHBOARD_HTML = """<!DOCTYPE html>
 
       try {
         clearCodeError();
-        const res = await fetch(`/api/dorms/code/${encodeURIComponent(cleanCode)}`);
+        const res = await fetch(`/api/dorms/code/${encodeURIComponent(cleanCode)}`, { cache: 'no-store' });
         if (!res.ok) {
           return false;
         }
@@ -1325,6 +1425,7 @@ DASHBOARD_HTML = """<!DOCTYPE html>
         currentDormData = data;
         activeDormId = data.dorm_id;
         localStorage.setItem('saved_dorm_code', data.dorm_code);
+        subscribeDormEvents(data.dorm_code);
 
         try {
           const url = new URL(window.location);
@@ -1365,10 +1466,10 @@ DASHBOARD_HTML = """<!DOCTYPE html>
         : `${fineTotal} ETB (${fineEach} each)`;
       document.getElementById('selected-dorm-approver').innerText = (curWeek && curWeek.approver) ? curWeek.approver : 'Not assigned';
 
-      const isCompleted = curWeek.status_code === 'completed' || curWeek.final_status === 'completed';
+      const isCompleted = curWeek.status_code === 'completed' || curWeek.final_status === 'completed' || curWeek.photo_status === 'approved';
       const isFined = curWeek.status_code === 'fined' || curWeek.final_status === 'fined';
-      const isSubmitted = curWeek.status_code === 'submitted' || curWeek.photo_status === 'submitted';
-      const isDoneReported = curWeek.status_code === 'done_reported' || curWeek.done_reported;
+      const isSubmitted = !isCompleted && (curWeek.status_code === 'submitted' || curWeek.photo_status === 'submitted');
+      const isDoneReported = !isCompleted && !isSubmitted && (curWeek.status_code === 'done_reported' || curWeek.done_reported);
       const cleanedAt = curWeek.cleaned_at_display || '';
       const cleanedAtSuffix = cleanedAt ? ` • ${cleanedAt}` : '';
 
@@ -1617,7 +1718,7 @@ DASHBOARD_HTML = """<!DOCTYPE html>
       try {
         const response = await fetch(
           `/api/dorms/code/${encodeURIComponent(data.dorm_code)}/review`,
-          { credentials: 'same-origin' }
+          { credentials: 'same-origin', cache: 'no-store' }
         );
         const review = await response.json();
         if (!review.authenticated) {
@@ -1769,6 +1870,8 @@ DASHBOARD_HTML = """<!DOCTYPE html>
 
     // --- Master Dashboard Data Fetcher ---
     async function fetchDashboardData() {
+      if (isFetchingDashboard) return;
+      isFetchingDashboard = true;
       const refreshIcon = document.getElementById('refresh-icon');
       if (refreshIcon) refreshIcon.classList.add('animate-spin');
       await refreshDashboardAuthStatus();
@@ -1782,7 +1885,7 @@ DASHBOARD_HTML = """<!DOCTYPE html>
 
       try {
         // Fetch platform system telemetry
-        const sysRes = await fetch('/api/status');
+        const sysRes = await fetch('/api/status', { cache: 'no-store' });
         if (sysRes.ok) {
           const sys = await sysRes.json();
           document.getElementById('stat-dorms').innerText = sys.stats.active_dorms_count;
@@ -1825,6 +1928,7 @@ DASHBOARD_HTML = """<!DOCTYPE html>
       } catch (err) {
         console.error("Dashboard refresh error:", err);
       } finally {
+        isFetchingDashboard = false;
         if (refreshIcon) refreshIcon.classList.remove('animate-spin');
       }
     }
@@ -1832,7 +1936,13 @@ DASHBOARD_HTML = """<!DOCTYPE html>
     // Initialize on load
     init3DCard();
     fetchDashboardData();
-    setInterval(fetchDashboardData, 15000);
+    setInterval(fetchDashboardData, 5000);
+    document.addEventListener('visibilitychange', () => {
+      if (document.visibilityState === 'visible') fetchDashboardData();
+    });
+    window.addEventListener('focus', () => {
+      fetchDashboardData();
+    });
   </script>
 </body>
 </html>
