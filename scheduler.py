@@ -115,6 +115,38 @@ def get_dorm_week_info(
         cleaner3_name=c3_name,
     )
 
+def get_effective_cleaners(
+    week_info: Optional[DormWeekInfo],
+    week_record: Optional[Dict[str, Any]],
+    members_by_id: Dict[int, str],
+) -> tuple[List[int], List[str], str, List[tuple[int, str]]]:
+    """
+    Resolve effective cleaners for a week from the live week_record (supporting /swap overrides)
+    or fall back to the rotation pair in week_info.
+    Returns (cleaner_ids, cleaner_names, cleaner_display, cleaner_pairs).
+    """
+    cleaner_pairs: List[tuple[int, str]] = []
+    if week_record:
+        for key in ("cleaner1_id", "cleaner2_id", "cleaner3_id"):
+            cid = week_record.get(key) or 0
+            if cid:
+                cname = members_by_id.get(cid, f"ID {cid}")
+                cleaner_pairs.append((cid, cname))
+    if not cleaner_pairs and week_info:
+        cleaner_pairs = [(cid, cname) for cid, cname in week_info.cleaners if cid]
+
+    cleaner_ids = [cid for cid, _ in cleaner_pairs]
+    cleaner_names = [cname for _, cname in cleaner_pairs]
+    if not cleaner_names:
+        cleaner_display = "Nobody"
+    elif len(cleaner_names) == 1:
+        cleaner_display = cleaner_names[0]
+    elif len(cleaner_names) == 2:
+        cleaner_display = f"{cleaner_names[0]} & {cleaner_names[1]}"
+    else:
+        cleaner_display = f"{', '.join(cleaner_names[:-1])} & {cleaner_names[-1]}"
+    return cleaner_ids, cleaner_names, cleaner_display, cleaner_pairs
+
 def _week_has_cleaning_activity(week_record: Optional[Dict[str, Any]]) -> bool:
     if not week_record:
         return False
@@ -499,11 +531,9 @@ async def send_dorm_cleaner_reminder(
         "Deadline: Friday 8:00 PM. Send a photo once done."
     )
 
-    c1_name = members_by_id.get(week_record["cleaner1_id"], f"ID {week_record['cleaner1_id']}")
-    c2_name = members_by_id.get(week_record["cleaner2_id"], f"ID {week_record['cleaner2_id']}")
-
+    _, _, _, effective_cleaners = get_effective_cleaners(week_info, week_record, members_by_id)
     reminder_meme = config.get_meme_file("reminder")
-    for c_id, c_name in week_info.cleaners:
+    for c_id, c_name in effective_cleaners:
         if not c_id:
             continue
         await send_dm_with_fallback(

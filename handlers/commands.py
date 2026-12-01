@@ -154,15 +154,15 @@ async def get_user_week_role(
         if cfg_m:
             members_by_id[user_id] = cfg_m.name
 
-    from scheduler import get_dorm_week_info
+    from scheduler import get_dorm_week_info, get_effective_cleaners
     week_info = get_dorm_week_info(dorm, pairs, members_by_id)
     if not week_info or week_info.week_number < 1:
         return False, "NOT_STARTED", ""
 
-    cleaners_str = week_info.cleaner_display
     week_record = await db.get_week(week_info.week_start, dorm_id=resolved_id)
+    cleaner_ids, _, cleaners_str, _ = get_effective_cleaners(week_info, week_record, members_by_id)
 
-    if user_id in week_info.cleaner_ids:
+    if user_id in cleaner_ids:
         if week_record and (week_record.get("final_status") == "completed" or week_record.get("photo_status") == "approved"):
             return False, "CLEANER_DONE", cleaners_str
         return True, "CLEANER", cleaners_str
@@ -297,8 +297,9 @@ async def get_dorm_main_menu_text(
             "Use the buttons below to check duty, fines, or rules."
         )
     else:
-        cleaner_display = week_info.cleaner_display
+        from scheduler import get_effective_cleaners
         week_record = await db.get_week(week_info.week_start, dorm_id=dorm_id)
+        _, _, cleaner_display, _ = get_effective_cleaners(week_info, week_record, members_by_id)
         is_completed_duty = bool(week_record and (week_record.get("final_status") == "completed" or week_record.get("photo_status") == "approved"))
         if is_completed_duty:
             action_text = "check duty, fines, or schedule"
@@ -374,15 +375,16 @@ async def get_status_content(user_id: Optional[int] = None, dorm_id: Optional[in
     members = await db.get_dorm_members(resolved_id)
     members_by_id = {m["user_id"]: m["name"] for m in members}
 
-    from scheduler import get_dorm_week_info
+    from scheduler import get_dorm_week_info, get_effective_cleaners
     week_info = get_dorm_week_info(dorm, pairs, members_by_id)
 
     week_record = await db.ensure_active_week(dorm, pairs, members, week_info) if (week_info and week_info.week_number >= 1) else None
     is_completed_duty = bool(week_record and (week_record.get("final_status") == "completed" or week_record.get("photo_status") == "approved"))
+    eff_cleaner_ids, _, cleaner_display, _ = get_effective_cleaners(week_info, week_record, members_by_id)
 
     is_cleaner = False
     if user_id and week_info and week_info.week_number >= 1 and not is_completed_duty:
-        is_cleaner = user_id in week_info.cleaner_ids
+        is_cleaner = user_id in eff_cleaner_ids
 
     if is_cleaner:
         keyboard = InlineKeyboardMarkup([
@@ -424,7 +426,7 @@ async def get_status_content(user_id: Optional[int] = None, dorm_id: Optional[in
 
     if not week_record:
         week_record = await db.get_week(week_info.week_start, dorm_id=resolved_id)
-    cleaner_display = week_info.cleaner_display
+    _, _, cleaner_display, _ = get_effective_cleaners(week_info, week_record, members_by_id)
 
     if week_record and week_record.get("approver_id"):
         approver_name = members_by_id.get(week_record["approver_id"], f"ID {week_record['approver_id']}")
@@ -515,7 +517,7 @@ async def get_schedule_content(dorm_id: Optional[int] = None, user_id: Optional[
     if not dorm or not pairs:
         return f"No schedule configured for {dorm['dorm_name'] if dorm else 'this dorm'}.", keyboard
 
-    from scheduler import get_dorm_week_info
+    from scheduler import get_dorm_week_info, get_effective_cleaners
     today = config.get_current_date()
     current_monday = config.get_monday_of_week(today)
 
@@ -532,6 +534,8 @@ async def get_schedule_content(dorm_id: Optional[int] = None, user_id: Optional[
         target_monday = base_monday + timedelta(weeks=i)
         w = get_dorm_week_info(dorm, pairs, members_by_id, target_date=target_monday)
         if w:
+            week_rec = await db.get_week(w.week_start, dorm_id=resolved_id) if target_monday == current_monday else None
+            _, _, disp, _ = get_effective_cleaners(w, week_rec, members_by_id)
             if target_monday == current_monday:
                 tag = " (This Week)"
             elif (target_monday - today).days <= 7 and target_monday > current_monday:
@@ -539,7 +543,7 @@ async def get_schedule_content(dorm_id: Optional[int] = None, user_id: Optional[
             else:
                 tag = ""
             date_str = f"{w.monday_date.strftime('%b %d')} – {w.friday_date.strftime('%b %d')}"
-            lines.append(f"• Week {w.week_number} ({date_str}){tag}: {w.cleaner_display}")
+            lines.append(f"• Week {w.week_number} ({date_str}){tag}: {disp}")
 
     return "\n".join(lines), keyboard
 
@@ -1633,12 +1637,6 @@ async def set_name_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -
     await db.set_setting(f"name_confirmed_{user.id}", "1")
     context.user_data.pop("awaiting_name", None)
 
-    if getattr(config, "MEMBERS", None):
-        for m in config.MEMBERS:
-            if m.user_id == user.id:
-                m.name = new_name
-                break
-
     await update.effective_message.reply_text(
         f"✅ Your name has been set to **{new_name}**!",
         parse_mode=ParseMode.MARKDOWN
@@ -1698,12 +1696,6 @@ async def handle_name_reply(update: Update, context: ContextTypes.DEFAULT_TYPE) 
 
     await db.update_member_name(user.id, new_name, dorm_id=dorm_id)
     await db.set_setting(f"name_confirmed_{user.id}", "1")
-
-    if getattr(config, "MEMBERS", None):
-        for m in config.MEMBERS:
-            if m.user_id == user.id:
-                m.name = new_name
-                break
 
     dorm = await db.get_dorm(dorm_id) if dorm_id else None
     d_name = dorm["dorm_name"] if dorm else "your dorm"

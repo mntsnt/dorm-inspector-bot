@@ -147,7 +147,7 @@ async def build_dorm_context(dorm_id: int, user_id: Optional[int] = None) -> str
     d_name = dorm.get("dorm_name", "Dorm Cleaning Schedule") if dorm else "Dorm Cleaning Schedule"
     fine_amt = dorm.get("fine_amount", 100) if dorm else 100
 
-    from scheduler import get_dorm_week_info
+    from scheduler import get_dorm_week_info, get_effective_cleaners
     pairs = await db.get_dorm_pairs(dorm_id)
     members = await db.get_dorm_members(dorm_id)
     members_by_id = {m["user_id"]: m["name"] for m in members}
@@ -164,14 +164,16 @@ async def build_dorm_context(dorm_id: int, user_id: Optional[int] = None) -> str
     week_info = get_dorm_week_info(dorm, pairs, members_by_id) if dorm else None
     week_str = "Schedule starting soon"
     duty_str = "Not active"
-    c1 = "Cleaner 1"
-    c2 = "Cleaner 2"
+    eff_cleaner_ids: List[int] = []
+    eff_cleaner_names: List[str] = []
+    eff_cleaner_display = "Cleaner 1 & Cleaner 2"
     record = None
     if week_info and week_info.week_number >= 1:
         week_str = f"Week {week_info.week_number} ({week_info.monday_date.strftime('%b %d')} – {week_info.friday_date.strftime('%b %d')})"
-        c1 = week_info.cleaner1_name
-        c2 = week_info.cleaner2_name
         record = await db.ensure_active_week(dorm, pairs, members, week_info)
+        eff_cleaner_ids, eff_cleaner_names, eff_cleaner_display, _ = get_effective_cleaners(
+            week_info, record, members_by_id
+        )
         approver = "Not yet assigned"
         status = "In progress (deadline Friday 8:00 PM)"
         if record:
@@ -188,7 +190,7 @@ async def build_dorm_context(dorm_id: int, user_id: Optional[int] = None) -> str
                 status = "Cleaners finished cleaning and submitted photo, waiting for approver review."
             elif record.get("done_reported"):
                 status = "Cleaners reported cleaning complete, waiting for photo proof."
-        duty_str = f"Cleaners: {c1} & {c2} | Approver: {approver} | Status: {status}"
+        duty_str = f"Cleaners: {eff_cleaner_display} | Approver: {approver} | Status: {status}"
 
     # Tsidat Leaderboard
     leaderboard = await db.get_tsidat_leaderboard(dorm_id)
@@ -234,10 +236,10 @@ async def build_dorm_context(dorm_id: int, user_id: Optional[int] = None) -> str
         dorm_admin_id = dorm.get("admin_id") if dorm else getattr(config, "ADMIN_ID", 0)
         is_admin = (user_id == dorm_admin_id or user_id == getattr(config, "ADMIN_ID", 0))
 
-        # Retrieve recent user topics/interactions to understand roommate habits and behavior
+        # Retrieve recent user topics/interactions scoped to dorm_id
         behavior_notes = ""
         try:
-            user_past_msgs = await db.get_user_recent_chat_history(user_id, limit=4)
+            user_past_msgs = await db.get_user_recent_chat_history(user_id, limit=4, dorm_id=dorm_id)
             recent_user_topics = [
                 m["content"].strip() for m in user_past_msgs if m.get("content") and len(m["content"].strip()) < 80
             ]
@@ -250,7 +252,7 @@ async def build_dorm_context(dorm_id: int, user_id: Optional[int] = None) -> str
             pass
 
         if week_info and week_info.week_number >= 1:
-            cleaner_ids = week_info.cleaner_ids
+            cleaner_ids = eff_cleaner_ids
             app_id = record.get("approver_id") if record else None
             is_approved_or_completed = bool(
                 record and (
@@ -267,7 +269,7 @@ async def build_dorm_context(dorm_id: int, user_id: Optional[int] = None) -> str
             )
 
             if user_id in cleaner_ids:
-                other_cleaners = [name for uid, name in zip(cleaner_ids, week_info.cleaner_names) if uid != user_id]
+                other_cleaners = [name for uid, name in zip(cleaner_ids, eff_cleaner_names) if uid != user_id]
                 partner_str = ", ".join(other_cleaners) if other_cleaners else "solo"
                 if is_approved_or_completed:
                     app_name = members_by_id.get(app_id, "the approver") if app_id else "the approver"
@@ -336,16 +338,16 @@ async def build_dorm_context(dorm_id: int, user_id: Optional[int] = None) -> str
                         f"\n=== SPEAKING USER CONTEXT ===\n"
                         f"User: {user_display} (ID: {user_id})\n"
                         f"Role: APPROVER (INSPECTOR)\n"
-                        f"Duty Status: YOU DO NOT CLEAN THE ROOM! You are the designated approver. Your job is to inspect and rate {week_info.cleaner_display}'s cleaning on Friday.\n"
+                        f"Duty Status: YOU DO NOT CLEAN THE ROOM! You are the designated approver. Your job is to inspect and rate {eff_cleaner_display}'s cleaning on Friday.\n"
                         f"Admin Status: {'Yes (Dorm Admin)' if is_admin else 'No'}\n"
                         f"Guideline: Never tell this user to clean. If they ask general questions, chat warmly with a wide perspective as a friendly mentor.{behavior_notes}"
                     )
-            elif user_id in members_by_id or config.is_member(user_id):
+            elif user_id in members_by_id or (is_primary and config.is_member(user_id)):
                 user_context = (
                     f"\n=== SPEAKING USER CONTEXT ===\n"
                     f"User: {user_display} (ID: {user_id})\n"
                     f"Role: OFF-DUTY ROOMMATE\n"
-                    f"Duty Status: OFF DUTY. You do NOT have cleaning duty this week! Cleaners on duty are {week_info.cleaner_display}.\n"
+                    f"Duty Status: OFF DUTY. You do NOT have cleaning duty this week! Cleaners on duty are {eff_cleaner_display}.\n"
                     f"Admin Status: {'Yes (Dorm Admin)' if is_admin else 'No'}\n"
                     f"Guideline: If user asks whether they clean, confirm they are off duty. "
                     f"If user asks general questions or wants to chat (advice, cooking, campus, humor, study), answer thoroughly and warmly with a wide perspective as a friend.{behavior_notes}"

@@ -580,9 +580,11 @@ async def create_or_update_dorm(
     dorm_code: Optional[str] = None,
     cleaners_per_week: int = 2
 ) -> Dict[str, Any]:
-    return await asyncio.to_thread(
+    res = await asyncio.to_thread(
         _create_or_update_dorm_sync, dorm_id, admin_id, dorm_name, topic_id, fine_amount, start_date, status, dorm_code, cleaners_per_week
     )
+    notify_dorm_change(dorm_id)
+    return res
 
 def _get_dorm_by_code_sync(code: str) -> Optional[Dict[str, Any]]:
     raw = (code or "").replace("`", "").replace("'", "").replace('"', '').replace("#", "").strip()
@@ -656,7 +658,10 @@ def _set_dorm_code_sync(dorm_id: int, new_code: str) -> Tuple[bool, str]:
 
 async def set_dorm_code(dorm_id: int, new_code: str) -> Tuple[bool, str]:
     """Set or update a custom dorm code for a dorm."""
-    return await asyncio.to_thread(_set_dorm_code_sync, dorm_id, new_code)
+    ok, msg = await asyncio.to_thread(_set_dorm_code_sync, dorm_id, new_code)
+    if ok:
+        notify_dorm_change(dorm_id)
+    return ok, msg
 
 def _get_dorm_sync(dorm_id: int) -> Optional[Dict[str, Any]]:
     default_gid = getattr(config, "DEFAULT_GROUP_ID", -1002378440774)
@@ -699,6 +704,7 @@ def _update_dorm_status_sync(dorm_id: int, status: str) -> None:
 
 async def update_dorm_status(dorm_id: int, status: str) -> None:
     await asyncio.to_thread(_update_dorm_status_sync, dorm_id, status)
+    notify_dorm_change(dorm_id)
 
 def _update_dorm_settings_sync(
     dorm_id: int,
@@ -730,6 +736,7 @@ async def update_dorm_settings(
     cleaners_per_week: Optional[int] = None,
 ) -> None:
     await asyncio.to_thread(_update_dorm_settings_sync, dorm_id, dorm_name, fine_amount, topic_id, start_date, cleaners_per_week)
+    notify_dorm_change(dorm_id)
 
 def _set_dorm_expected_members_sync(dorm_id: int, expected_members: int) -> bool:
     with _get_connection() as conn:
@@ -742,7 +749,10 @@ def _set_dorm_expected_members_sync(dorm_id: int, expected_members: int) -> bool
         return cursor.rowcount == 1
 
 async def set_dorm_expected_members(dorm_id: int, expected_members: int) -> bool:
-    return await asyncio.to_thread(_set_dorm_expected_members_sync, dorm_id, expected_members)
+    ok = await asyncio.to_thread(_set_dorm_expected_members_sync, dorm_id, expected_members)
+    if ok:
+        notify_dorm_change(dorm_id)
+    return ok
 
 def _set_dorm_team_size_sync(dorm_id: int, team_size: int) -> bool:
     with _get_connection() as conn:
@@ -755,7 +765,10 @@ def _set_dorm_team_size_sync(dorm_id: int, team_size: int) -> bool:
         return cursor.rowcount == 1
 
 async def set_dorm_team_size(dorm_id: int, team_size: int) -> bool:
-    return await asyncio.to_thread(_set_dorm_team_size_sync, dorm_id, team_size)
+    ok = await asyncio.to_thread(_set_dorm_team_size_sync, dorm_id, team_size)
+    if ok:
+        notify_dorm_change(dorm_id)
+    return ok
 
 def _activate_dorm_if_ready_sync(
     dorm_id: int,
@@ -794,9 +807,12 @@ async def activate_dorm_if_ready(
     expected_members: int
 ) -> bool:
     """Activate a setup dorm once its expected roster is fully registered and connected."""
-    return await asyncio.to_thread(
+    ok = await asyncio.to_thread(
         _activate_dorm_if_ready_sync, dorm_id, start_date, team_size, expected_members
     )
+    if ok:
+        notify_dorm_change(dorm_id)
+    return ok
 
 def _set_dorm_ai_key_sync(dorm_id: int, api_key: Optional[str]) -> None:
     with _get_connection() as conn:
@@ -853,6 +869,11 @@ def _update_member_name_sync(user_id: int, new_name: str, dorm_id: Optional[int]
 
 async def update_member_name(user_id: int, new_name: str, dorm_id: Optional[int] = None) -> None:
     await asyncio.to_thread(_update_member_name_sync, user_id, new_name, dorm_id)
+    if dorm_id:
+        notify_dorm_change(dorm_id)
+    else:
+        for d in await get_user_dorms(user_id):
+            notify_dorm_change(d.get("dorm_id"))
 
 def _get_user_chat_id_sync(user_id: int) -> Optional[int]:
     with _get_connection() as conn:
@@ -926,7 +947,10 @@ async def add_dorm_member(
     username: Optional[str] = None,
     is_admin: int = 0
 ) -> Tuple[bool, str]:
-    return await asyncio.to_thread(_add_dorm_member_sync, dorm_id, user_id, name, chat_id, username, is_admin)
+    ok, msg = await asyncio.to_thread(_add_dorm_member_sync, dorm_id, user_id, name, chat_id, username, is_admin)
+    if ok:
+        notify_dorm_change(dorm_id)
+    return ok, msg
 
 def _remove_dorm_member_sync(dorm_id: int, user_id: int) -> None:
     with _get_connection() as conn:
@@ -935,6 +959,7 @@ def _remove_dorm_member_sync(dorm_id: int, user_id: int) -> None:
 
 async def remove_dorm_member(dorm_id: int, user_id: int) -> None:
     await asyncio.to_thread(_remove_dorm_member_sync, dorm_id, user_id)
+    notify_dorm_change(dorm_id)
 
 def _leave_dorm_sync(dorm_id: int, user_id: int) -> Tuple[bool, str]:
     """Cleanly remove a member from a dorm with duty checks and pair maintenance."""
@@ -993,7 +1018,10 @@ def _leave_dorm_sync(dorm_id: int, user_id: int) -> Tuple[bool, str]:
         return True, f"Successfully left {dorm_name}."
 
 async def leave_dorm(dorm_id: int, user_id: int) -> Tuple[bool, str]:
-    return await asyncio.to_thread(_leave_dorm_sync, dorm_id, user_id)
+    ok, msg = await asyncio.to_thread(_leave_dorm_sync, dorm_id, user_id)
+    if ok:
+        notify_dorm_change(dorm_id)
+    return ok, msg
 
 def _get_dorm_members_sync(dorm_id: int) -> List[Dict[str, Any]]:
     default_gid = getattr(config, "DEFAULT_GROUP_ID", -1002378440774)
@@ -1133,6 +1161,7 @@ def _set_dorm_pairs_sync(dorm_id: int, pairs: List[Any]) -> None:
 
 async def set_dorm_pairs(dorm_id: int, pairs: List[Any]) -> None:
     await asyncio.to_thread(_set_dorm_pairs_sync, dorm_id, pairs)
+    notify_dorm_change(dorm_id)
 
 def _get_dorm_pairs_sync(dorm_id: int) -> List[Dict[str, Any]]:
     default_gid = getattr(config, "DEFAULT_GROUP_ID", -1002378440774)
@@ -1200,7 +1229,9 @@ def _auto_generate_dorm_pairs_sync(dorm_id: int) -> List[Tuple[int, ...]]:
     return teams
 
 async def auto_generate_dorm_pairs(dorm_id: int) -> List[Tuple[int, ...]]:
-    return await asyncio.to_thread(_auto_generate_dorm_pairs_sync, dorm_id)
+    teams = await asyncio.to_thread(_auto_generate_dorm_pairs_sync, dorm_id)
+    notify_dorm_change(dorm_id)
+    return teams
 
 # ---------------------------------------------------------------------------
 # Week Duty Operations (Scoped to dorm_id)
@@ -1243,9 +1274,13 @@ async def get_or_create_week(
     cleaner3_id: int = 0
 ) -> Dict[str, Any]:
     resolved_id = _resolve_dorm_id(dorm_id)
-    return await asyncio.to_thread(
+    existed = await get_week(week_start, dorm_id=resolved_id) is not None
+    week = await asyncio.to_thread(
         _get_or_create_week_sync, week_start, week_number, cleaner1_id, cleaner2_id, eligible_approver_ids, resolved_id, cleaner3_id
     )
+    if not existed:
+        notify_dorm_change(resolved_id)
+    return week
 
 def _set_week_approver_sync(week_start: str, approver_id: int, dorm_id: int = 0) -> bool:
     default_gid = getattr(config, "DEFAULT_GROUP_ID", -1002378440774)
@@ -1603,11 +1638,11 @@ async def update_photo_status(
     await asyncio.to_thread(_update_photo_status_sync, week_start, status, final_status, resolved_id, rating, review_text)
     notify_dorm_change(resolved_id)
 
-def _early_cleaning_bonus(week_start: str, cleaned_at: Optional[str]) -> int:
+def _early_cleaning_bonus(week_start: str, cleaned_at: Optional[Any]) -> int:
     if not cleaned_at:
         return 0
     try:
-        cleaned_time = datetime.fromisoformat(cleaned_at)
+        cleaned_time = cleaned_at if isinstance(cleaned_at, datetime) else datetime.fromisoformat(cleaned_at)
         if cleaned_time.tzinfo is None:
             cleaned_time = cleaned_time.replace(tzinfo=config.TIMEZONE)
         cleaned_day = cleaned_time.astimezone(config.TIMEZONE).date()
@@ -2009,9 +2044,12 @@ async def create_fines_for_week(
     cleaner3_name: str = ""
 ) -> bool:
     resolved_id = _resolve_dorm_id(dorm_id)
-    return await asyncio.to_thread(
+    ok = await asyncio.to_thread(
         _create_fines_sync, week_start, cleaner1_id, cleaner1_name, cleaner2_id, cleaner2_name, fine_each, resolved_id, cleaner3_id, cleaner3_name
     )
+    if ok:
+        notify_dorm_change(resolved_id)
+    return ok
 
 def _get_unpaid_fines_summary_sync(dorm_id: int = 0) -> List[Dict[str, Any]]:
     with _get_connection() as conn:
@@ -2292,6 +2330,11 @@ def _update_member_id_sync(old_id: int, new_id: int, dorm_id: Optional[int] = No
 
 async def update_member_id_in_db(old_id: int, new_id: int, dorm_id: Optional[int] = None) -> None:
     await asyncio.to_thread(_update_member_id_sync, old_id, new_id, dorm_id)
+    if dorm_id is not None:
+        notify_dorm_change(dorm_id)
+    else:
+        for d in await get_user_dorms(new_id):
+            notify_dorm_change(d.get("dorm_id"))
 
 # ---------------------------------------------------------------------------
 # Initial Dorm Seeding (Smooth Migration of Existing Setup)
@@ -2338,14 +2381,14 @@ def _seed_default_dorm_sync() -> None:
                 updated_at = CURRENT_TIMESTAMP;
         """, (group_id, topic_id, admin_id, fine_amount, start_date, default_code))
 
-        # Seed pre-configured members from config.MEMBERS as already connected
+        # Seed pre-configured members from config.MEMBERS as already connected (preserve user-customized names)
         for m in getattr(config, "MEMBERS", []):
             is_adm = 1 if m.user_id in (admin_id, 7220854785, 6163528558) else 0
             conn.execute("""
                 INSERT INTO dorm_members (dorm_id, user_id, name, chat_id, is_admin)
                 VALUES (?, ?, ?, ?, ?)
                 ON CONFLICT(dorm_id, user_id) DO UPDATE SET
-                    name = excluded.name,
+                    name = COALESCE(NULLIF(dorm_members.name, ''), excluded.name),
                     chat_id = COALESCE(dorm_members.chat_id, excluded.chat_id, excluded.user_id),
                     is_admin = CASE WHEN excluded.is_admin = 1 THEN 1 ELSE dorm_members.is_admin END;
             """, (group_id, m.user_id, m.name, m.user_id, is_adm))
@@ -2355,7 +2398,7 @@ def _seed_default_dorm_sync() -> None:
                 INSERT INTO users (user_id, name, chat_id, updated_at)
                 VALUES (?, ?, ?, CURRENT_TIMESTAMP)
                 ON CONFLICT(user_id) DO UPDATE SET
-                    name = excluded.name,
+                    name = COALESCE(NULLIF(users.name, ''), excluded.name),
                     chat_id = COALESCE(users.chat_id, excluded.chat_id, excluded.user_id),
                     updated_at = CURRENT_TIMESTAMP;
             """, (m.user_id, m.name, m.user_id))

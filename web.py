@@ -28,7 +28,7 @@ import uvicorn
 
 import config
 import db
-from scheduler import get_dorm_week_info
+from scheduler import get_dorm_week_info, get_effective_cleaners
 
 logger = logging.getLogger("DormInspectorWeb")
 
@@ -288,10 +288,10 @@ async def list_active_dorms(request: Request) -> Any:
         members_by_id = {m["user_id"]: m["name"] for m in members}
         
         week_info = get_dorm_week_info(d, pairs, members_by_id, target_date=current_date)
-        cleaner1_name = week_info.cleaner1_name if week_info else "TBD"
-        cleaner2_name = week_info.cleaner2_name if week_info else "TBD"
-
         week_record = await db.get_week(week_info.week_start, dorm_id=d_id) if week_info else None
+        _, eff_names, _, _ = get_effective_cleaners(week_info, week_record, members_by_id)
+        cleaner1_name = eff_names[0] if len(eff_names) > 0 else "TBD"
+        cleaner2_name = eff_names[1] if len(eff_names) > 1 else ""
         if not week_info or week_info.week_number < 1:
             duty_status = f"Starts {d.get('start_date', 'Soon')}"
         else:
@@ -423,7 +423,7 @@ async def get_dorm_detail(dorm_identifier: str) -> Dict[str, Any]:
                 )
                 status_code = "done_reported"
 
-    # Next 4 weeks schedule preview
+    # Next 4 weeks schedule preview (reflect active DB swap overrides for the current week)
     schedule_preview = []
     if pairs:
         current_monday = config.get_monday_of_week(current_date)
@@ -432,17 +432,22 @@ async def get_dorm_detail(dorm_identifier: str) -> Dict[str, Any]:
             tgt_monday = current_monday + timedelta(weeks=i)
             fw = get_dorm_week_info(dorm, pairs, members_by_id, target_date=tgt_monday)
             if fw:
+                is_cur_wk = (tgt_monday == current_monday)
+                wk_rec = week_record if (is_cur_wk and week_record) else (
+                    await db.get_week(fw.week_start, dorm_id=dorm_id) if is_cur_wk else None
+                )
+                _, fw_names, fw_disp, _ = get_effective_cleaners(fw, wk_rec, members_by_id)
                 schedule_preview.append({
                     "week_number": fw.week_number,
                     "week_start": fw.week_start,
                     "monday": fw.monday_date.strftime("%b %d"),
                     "friday": fw.friday_date.strftime("%b %d"),
-                    "cleaner1": fw.cleaner1_name,
-                    "cleaner2": fw.cleaner2_name,
-                    "cleaner3": getattr(fw, "cleaner3_name", ""),
-                    "cleaners_display": fw.cleaner_display,
-                    "cleaners": fw.cleaner_names,
-                    "is_current": (tgt_monday == current_monday)
+                    "cleaner1": fw_names[0] if len(fw_names) > 0 else "TBD",
+                    "cleaner2": fw_names[1] if len(fw_names) > 1 else "",
+                    "cleaner3": fw_names[2] if len(fw_names) > 2 else "",
+                    "cleaners_display": fw_disp,
+                    "cleaners": fw_names,
+                    "is_current": is_cur_wk
                 })
 
     leaderboard = await db.get_tsidat_leaderboard(dorm_id)
@@ -466,8 +471,11 @@ async def get_dorm_detail(dorm_identifier: str) -> Dict[str, Any]:
             "rating": h.get("rating")
         })
 
-    cleaner_names_list = week_info.cleaner_names if week_info else []
-    cleaners_disp = week_info.cleaner_display if week_info else "TBD"
+    if week_info:
+        _, cleaner_names_list, cleaners_disp, _ = get_effective_cleaners(week_info, week_record, members_by_id)
+    else:
+        cleaner_names_list = []
+        cleaners_disp = "TBD"
 
     return {
         "dorm_id": dorm_id,
@@ -480,9 +488,9 @@ async def get_dorm_detail(dorm_identifier: str) -> Dict[str, Any]:
         "current_week": {
             "week_number": week_info.week_number if week_info else 0,
             "week_start": week_info.week_start if week_info else "",
-            "cleaner1": week_info.cleaner1_name if week_info else "TBD",
-            "cleaner2": week_info.cleaner2_name if week_info else "",
-            "cleaner3": getattr(week_info, "cleaner3_name", "") if week_info else "",
+            "cleaner1": cleaner_names_list[0] if len(cleaner_names_list) > 0 else "TBD",
+            "cleaner2": cleaner_names_list[1] if len(cleaner_names_list) > 1 else "",
+            "cleaner3": cleaner_names_list[2] if len(cleaner_names_list) > 2 else "",
             "cleaners_display": cleaners_disp,
             "cleaners": cleaner_names_list,
             "approver": approver_name,
@@ -667,9 +675,17 @@ async def get_dashboard_review_photo(
             photo_response = await client.get(telegram_file.file_path)
         if photo_response.status_code != 200:
             raise HTTPException(status_code=502, detail="Telegram could not provide the review photo.")
-        media_type = photo_response.headers.get("content-type", "image/jpeg")
+        media_type = photo_response.headers.get("content-type", "image/jpeg").split(";", 1)[0].strip().lower()
+        file_lower = (telegram_file.file_path or "").lower()
         if not media_type.startswith("image/"):
-            raise HTTPException(status_code=502, detail="Telegram returned an invalid review image.")
+            if file_lower.endswith(".png"):
+                media_type = "image/png"
+            elif file_lower.endswith(".webp"):
+                media_type = "image/webp"
+            elif file_lower.endswith((".jpg", ".jpeg")):
+                media_type = "image/jpeg"
+            else:
+                raise HTTPException(status_code=502, detail="Telegram returned an invalid review image.")
         return Response(
             content=photo_response.content,
             media_type=media_type,
@@ -1859,9 +1875,10 @@ DASHBOARD_HTML = """<!DOCTYPE html>
           : (h.final_status === 'fined' ? 'FINED ⚠️' : 'PENDING');
         const statusClass = h.final_status === 'fined' ? 'text-red-400 font-bold' : 'text-white font-bold';
 
+        const cleanersDisp = h.cleaners_display || [h.cleaner1, h.cleaner2, h.cleaner3].filter(Boolean).join(' & ');
         return `
           <div class="p-1 rounded panel-subtle flex items-center justify-between text-[9px] font-mono">
-            <span class="text-white/80">W${h.week_number}: ${h.cleaner1} & ${h.cleaner2}</span>
+            <span class="text-white/80">W${h.week_number}: ${cleanersDisp}</span>
             <span class="${statusClass}">${statusText}</span>
           </div>
         `;

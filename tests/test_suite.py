@@ -3295,5 +3295,98 @@ class TestDormInspectorBot(unittest.IsolatedAsyncioTestCase):
             self.assertIsNotNone(resolved_clean)
             self.assertEqual(resolved_clean[0]["dorm_id"], dorm_duty)
 
+    async def test_swap_and_name_sync_across_bot_scheduler_ai_and_web(self):
+        """Swaps and /name updates persist in DB, survive restarts, and sync across commands, AI, scheduler, and web."""
+        import web
+        import scheduler
+        from handlers import commands
+        from services import ai_service
+
+        await db.init_db()
+        await db.seed_default_dorm()
+        dorm_id = config.DEFAULT_GROUP_ID
+        dorm = await db.get_dorm(dorm_id)
+
+        # 1. Updating name for a default member does not raise FrozenInstanceError and persists across seed_default_dorm()
+        member_uid = config.MEMBERS[0].user_id
+        orig_name = config.MEMBERS[0].name
+        name_update = MagicMock()
+        name_update.effective_user.id = member_uid
+        name_update.effective_chat.id = member_uid
+        name_update.effective_chat.type = "private"
+        name_update.effective_message.reply_text = AsyncMock()
+        name_ctx = MagicMock()
+        name_ctx.args = ["Bilisuma", "Custom"]
+        name_ctx.user_data = {}
+        await commands.set_name_command(name_update, name_ctx)
+        await db.seed_default_dorm()
+        refreshed = await db.get_dorm_member(dorm_id, member_uid)
+        self.assertEqual(refreshed["name"], "Bilisuma Custom")
+
+        # Restore original display name cleanly via DB
+        await db.update_member_name(member_uid, orig_name, dorm_id=dorm_id)
+
+        # 2. Swap duty on an active week and verify Status, Schedule, Roles, AI, Web, and Reminders all use swapped cleaner
+        pairs = await db.get_dorm_pairs(dorm_id)
+        members = await db.get_dorm_members(dorm_id)
+        m_map = {m["user_id"]: m["name"] for m in members}
+        swap_target_id = pairs[2]["cleaner1_id"]
+        swap_target_name = m_map[swap_target_id]
+        eligible_approver = pairs[3]["cleaner1_id"]
+
+        with (
+            patch("config.get_current_date", return_value=date(2026, 11, 24)),
+            patch("config.get_current_time", return_value=datetime(2026, 11, 24, 15, 0, tzinfo=config.TIMEZONE)),
+        ):
+            w_info = scheduler.get_dorm_week_info(dorm, pairs, m_map)
+            await db.get_or_create_week(
+                w_info.week_start, w_info.week_number, w_info.cleaner1_id, w_info.cleaner2_id,
+                [eligible_approver], dorm_id=dorm_id
+            )
+            swap_id = await db.create_swap_request(dorm_id, w_info.week_start, w_info.cleaner1_id, swap_target_id)
+            ok, _ = await db.execute_swap(swap_id)
+            self.assertTrue(ok)
+
+            is_cl_new, role_new, _ = await commands.get_user_week_role(swap_target_id, dorm_id=dorm_id)
+            is_cl_old, role_old, _ = await commands.get_user_week_role(w_info.cleaner1_id, dorm_id=dorm_id)
+            self.assertTrue(is_cl_new)
+            self.assertEqual(role_new, "CLEANER")
+            self.assertFalse(is_cl_old)
+            self.assertEqual(role_old, "OFF_DUTY")
+
+            status_txt, _ = await commands.get_status_content(user_id=swap_target_id, dorm_id=dorm_id)
+            self.assertIn(swap_target_name, status_txt)
+            sched_txt, _ = await commands.get_schedule_content(dorm_id=dorm_id, user_id=swap_target_id)
+            self.assertIn(swap_target_name, sched_txt)
+
+            ai_ctx = await ai_service.build_dorm_context(dorm_id, user_id=swap_target_id)
+            self.assertIn(swap_target_name, ai_ctx)
+            self.assertIn("Role: CLEANER ON DUTY", ai_ctx)
+
+            detail = await web.get_dorm_detail(dorm["dorm_code"])
+            self.assertIn(swap_target_name, detail["current_week"]["cleaners"])
+            self.assertIn(swap_target_name, detail["schedule"][0]["cleaners"])
+
+            # Verify reminder sends DM to swapped-in cleaner rather than swapped-out cleaner
+            await db.mark_announced(w_info.week_start, dorm_id=dorm_id)
+            rem_ctx = MagicMock()
+            rem_ctx.bot.send_photo = AsyncMock()
+            rem_ctx.bot.send_message = AsyncMock()
+            rem_ctx.bot.get_me = AsyncMock(return_value=MagicMock(username="DormTestBot"))
+            with (
+                patch("config.get_current_date", return_value=date(2026, 11, 25)),
+                patch("config.get_current_time", return_value=datetime(2026, 11, 25, 10, 0, tzinfo=config.TIMEZONE)),
+            ):
+                sent = await scheduler.send_dorm_cleaner_reminder(
+                    rem_ctx,
+                    dorm_id,
+                    now_date=date(2026, 11, 25),
+                    now_time=datetime(2026, 11, 25, 10, 0, tzinfo=config.TIMEZONE),
+                )
+            self.assertTrue(sent)
+            dm_chats = [c.kwargs.get("chat_id") for c in rem_ctx.bot.send_photo.call_args_list]
+            self.assertIn(swap_target_id, dm_chats)
+            self.assertNotIn(w_info.cleaner1_id, dm_chats)
+
 if __name__ == "__main__":
     unittest.main()

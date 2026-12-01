@@ -601,24 +601,36 @@ async def confirm_cleaned_callback(update: Update, context: ContextTypes.DEFAULT
         pass
 
     # Record approver decision with 5-star rating and Tsidat tokens
-    await db.record_approver_decision(
-        week_start,
-        decision="cleaned",
-        final_status="completed",
-        dorm_id=dorm_id,
-        rating=5,
-        review_text="Cleaned and verified on Friday check. 🌟"
-    )
+    if week_record.get("photo_file_id"):
+        await db.update_photo_status(
+            week_start,
+            status="approved",
+            final_status="completed",
+            dorm_id=dorm_id,
+            rating=5,
+            review_text="Cleaned and verified on Friday check. 🌟"
+        )
+    else:
+        await db.record_approver_decision(
+            week_start,
+            decision="cleaned",
+            final_status="completed",
+            dorm_id=dorm_id,
+            rating=5,
+            review_text="Cleaned and verified on Friday check. 🌟"
+        )
 
     c1_id = week_record["cleaner1_id"]
-    c2_id = week_record["cleaner2_id"]
-    await db.add_tsidat_tokens(dorm_id, c1_id, 25)
-    await db.add_tsidat_tokens(dorm_id, c2_id, 25)
-    await db.add_tsidat_tokens(dorm_id, approver_id, 5)
+    c2_id = week_record.get("cleaner2_id", 0)
+    c3_id = week_record.get("cleaner3_id", 0)
+    for cid in (c1_id, c2_id, c3_id):
+        if cid:
+            await db.add_tsidat_tokens(dorm_id, cid, 25)
+    if approver_id:
+        await db.add_tsidat_tokens(dorm_id, approver_id, 5)
 
     c1 = await db.get_dorm_member(dorm_id, c1_id)
-    c2 = await db.get_dorm_member(dorm_id, c2_id)
-    c3_id = week_record.get("cleaner3_id", 0)
+    c2 = await db.get_dorm_member(dorm_id, c2_id) if c2_id else None
     c3 = await db.get_dorm_member(dorm_id, c3_id) if c3_id else None
     c1_name = c1["name"] if c1 else f"ID {c1_id}"
     c2_name = c2["name"] if c2 else (f"ID {c2_id}" if c2_id else "")

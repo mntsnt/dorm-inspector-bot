@@ -36,13 +36,8 @@ async def swap_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -> No
                 await message.reply_text("You are not a member of this dorm.")
                 return
     else:
-        user_dorms = await db.get_user_dorms(user.id)
-        if user_dorms:
-            dorm_id = user_dorms[0]["dorm_id"]
-            dorm = await db.get_dorm(dorm_id)
-        elif config.is_member(user.id) or user.id == getattr(config, "ADMIN_ID", 6163528558):
-            dorm_id = getattr(config, "DEFAULT_GROUP_ID", -1002378440774)
-            dorm = await db.get_dorm(dorm_id)
+        from handlers.commands import _resolve_user_dorm
+        dorm = await _resolve_user_dorm(user.id)
 
     if not dorm:
         await message.reply_text("🧼 No active dorm found. Send `/setup` to initialize.", parse_mode=ParseMode.MARKDOWN)
