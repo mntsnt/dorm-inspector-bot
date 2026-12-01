@@ -778,7 +778,8 @@ class TestDormInspectorBot(unittest.IsolatedAsyncioTestCase):
         from handlers import commands
 
         # 1. Main menu welcome text mentions the Nov 23 announcement and cleaners
-        menu_text = commands.get_main_menu_text("Nahom")
+        with patch("config.get_current_date", return_value=date(2026, 11, 24)):
+            menu_text = commands.get_main_menu_text("Nahom")
         self.assertIn("Nahom", menu_text)
         self.assertIn("Bilisuma & Nahom", menu_text)
 
@@ -1793,7 +1794,8 @@ class TestDormInspectorBot(unittest.IsolatedAsyncioTestCase):
         )
 
         # 1. Cleaner context
-        ctx_cleaner = await ai_service.build_dorm_context(test_dorm_id, user_id=cleaner1_id)
+        with patch("config.get_current_date", return_value=date(2026, 11, 24)):
+            ctx_cleaner = await ai_service.build_dorm_context(test_dorm_id, user_id=cleaner1_id)
         self.assertIn("Role: CLEANER ON DUTY", ctx_cleaner)
         self.assertIn("Partner: CleanerB", ctx_cleaner)
         self.assertIn("YOU ARE ON CLEANING DUTY THIS WEEK", ctx_cleaner)
@@ -1813,12 +1815,14 @@ class TestDormInspectorBot(unittest.IsolatedAsyncioTestCase):
         self.assertNotIn("on cleaning duty", reported_reply)
 
         # 2. Approver context
-        ctx_approver = await ai_service.build_dorm_context(test_dorm_id, user_id=approver_id)
+        with patch("config.get_current_date", return_value=date(2026, 11, 24)):
+            ctx_approver = await ai_service.build_dorm_context(test_dorm_id, user_id=approver_id)
         self.assertIn("Role: APPROVER (INSPECTOR)", ctx_approver)
         self.assertIn("YOU DO NOT CLEAN THE ROOM!", ctx_approver)
 
         # 3. Off-duty context
-        ctx_offduty = await ai_service.build_dorm_context(test_dorm_id, user_id=offduty_id)
+        with patch("config.get_current_date", return_value=date(2026, 11, 24)):
+            ctx_offduty = await ai_service.build_dorm_context(test_dorm_id, user_id=offduty_id)
         self.assertIn("Role: OFF-DUTY ROOMMATE", ctx_offduty)
         self.assertIn("OFF DUTY. You do NOT have cleaning duty this week!", ctx_offduty)
 
@@ -3028,6 +3032,153 @@ class TestDormInspectorBot(unittest.IsolatedAsyncioTestCase):
         self.assertIn("already completed your cleaning duty", ai_reply)
         self.assertIn("done for the week", ai_reply)
         self.assertNotIn("Submit photo proof before Friday", ai_reply)
+
+    async def test_photo_submission_only_sent_to_approver_never_group_buttons(self):
+        """Pre-approval photo and Approve/Reject buttons go ONLY to the assigned approver DM, never to the group."""
+        from telegram.error import TelegramError
+        from handlers.cleaning import photo_message_handler
+
+        await db.init_db()
+        dorm_id = -1005555991
+        await db.create_or_update_dorm(
+            dorm_id=dorm_id,
+            admin_id=105,
+            dorm_name="Private Review Dorm",
+            start_date="2026-11-23"
+        )
+        for uid, name in ((102, "Cleaner A"), (103, "Cleaner B"), (104, "Approver"), (105, "Admin")):
+            await db.add_dorm_member(dorm_id, uid, name, is_admin=1 if uid == 105 else 0)
+        await db.set_dorm_pairs(dorm_id, [(102, 103), (104, 105)])
+        week = await db.get_or_create_week("2026-11-23", 1, 102, 103, [104], dorm_id=dorm_id)
+        approver_id = week["approver_id"]
+
+        # Case A: Cleaner submits photo in DM; approver DM succeeds
+        update = MagicMock()
+        update.effective_user.id = 102
+        update.effective_user.first_name = "Cleaner A"
+        update.effective_chat.type = "private"
+        update.effective_chat.id = 102
+        update.message.photo = [MagicMock(file_id="proof_dm_only_01")]
+        update.message.caption = None
+        update.message.reply_text = AsyncMock()
+
+        context = MagicMock()
+        context.bot.send_photo = AsyncMock()
+        context.bot.send_message = AsyncMock()
+        context.bot.get_me = AsyncMock(return_value=MagicMock(username="DormTestBot"))
+
+        with (
+            patch("config.get_current_date", return_value=date(2026, 11, 24)),
+            patch("config.get_current_time", return_value=datetime(2026, 11, 24, 12, 0, tzinfo=config.TIMEZONE)),
+        ):
+            await photo_message_handler(update, context)
+
+        # Photo + Approve/Reject buttons sent ONLY to approver_id, NEVER to dorm_id
+        photo_chats = [c.kwargs.get("chat_id") for c in context.bot.send_photo.call_args_list]
+        self.assertEqual(photo_chats, [approver_id])
+        approver_markup = context.bot.send_photo.call_args.kwargs.get("reply_markup")
+        self.assertIsNotNone(approver_markup)
+        # Group receives text notice with NO reply_markup buttons
+        group_msg_calls = [c for c in context.bot.send_message.call_args_list if c.kwargs.get("chat_id") == dorm_id]
+        self.assertEqual(len(group_msg_calls), 1)
+        self.assertIsNone(group_msg_calls[0].kwargs.get("reply_markup"))
+
+        # Case B: Approver DM fails (blocked/not started) -> STILL no Approve/Reject buttons or photo sent to group
+        dorm_id_2 = -1005555992
+        await db.create_or_update_dorm(dorm_id=dorm_id_2, admin_id=205, dorm_name="NoFallback Buttons Dorm", start_date="2026-11-23")
+        for uid, name in ((202, "Cleaner 1"), (203, "Cleaner 2"), (204, "Approver 2"), (205, "Admin 2")):
+            await db.add_dorm_member(dorm_id_2, uid, name)
+        await db.set_dorm_pairs(dorm_id_2, [(202, 203), (204, 205)])
+        await db.get_or_create_week("2026-11-23", 1, 202, 203, [204], dorm_id=dorm_id_2)
+
+        update2 = MagicMock()
+        update2.effective_user.id = 202
+        update2.effective_user.first_name = "Cleaner 1"
+        update2.effective_chat.type = "group"
+        update2.effective_chat.id = dorm_id_2
+        update2.message.photo = [MagicMock(file_id="proof_group_02")]
+        update2.message.caption = "cleaned"
+        update2.message.reply_text = AsyncMock()
+
+        context2 = MagicMock()
+        context2.bot.send_photo = AsyncMock(side_effect=TelegramError("Forbidden: bot can't initiate conversation"))
+        context2.bot.send_message = AsyncMock()
+        context2.bot.get_me = AsyncMock(return_value=MagicMock(username="DormTestBot"))
+
+        with (
+            patch("config.get_current_date", return_value=date(2026, 11, 24)),
+            patch("config.get_current_time", return_value=datetime(2026, 11, 24, 12, 0, tzinfo=config.TIMEZONE)),
+        ):
+            await photo_message_handler(update2, context2)
+
+        # Group reply must NOT attach any Approve/Reject keyboard
+        self.assertTrue(update2.message.reply_text.called)
+        self.assertIsNone(update2.message.reply_text.call_args.kwargs.get("reply_markup"))
+        self.assertEqual([c.kwargs.get("chat_id") for c in context2.bot.send_photo.call_args_list], [204])
+
+    async def test_only_assigned_approver_can_approve_or_reject(self):
+        """Cleaners, other roommates, and non-approver Admins are all blocked from approving or rejecting."""
+        from handlers import approval
+
+        await db.init_db()
+        dorm_id = -1005555993
+        admin_id = 305
+        approver_id = 304
+        await db.create_or_update_dorm(dorm_id=dorm_id, admin_id=admin_id, dorm_name="Strict Approver Dorm", start_date="2026-11-23")
+        for uid, name in ((302, "Cleaner X"), (303, "Cleaner Y"), (approver_id, "Approver Z"), (admin_id, "Dorm Admin")):
+            await db.add_dorm_member(dorm_id, uid, name, is_admin=1 if uid == admin_id else 0)
+        await db.set_dorm_pairs(dorm_id, [(302, 303), (approver_id, admin_id)])
+        await db.get_or_create_week("2026-11-23", 1, 302, 303, [approver_id], dorm_id=dorm_id)
+        await db.submit_photo("2026-11-23", "strict_proof_1", 302, dorm_id=dorm_id)
+
+        for unauthorized_id in (302, 303, admin_id):
+            q_up = MagicMock()
+            q_up.callback_query.data = f"approve_{dorm_id}_2026-11-23"
+            q_up.callback_query.from_user.id = unauthorized_id
+            q_up.callback_query.answer = AsyncMock()
+            await approval.approve_photo_callback(q_up, MagicMock())
+            self.assertIn("Only the assigned approver", q_up.callback_query.answer.call_args[0][0])
+
+            cmd_up = MagicMock()
+            cmd_up.effective_user.id = unauthorized_id
+            cmd_up.effective_user.first_name = "Member"
+            cmd_up.effective_chat.type = "group"
+            cmd_up.effective_chat.id = dorm_id
+            cmd_up.effective_message.reply_text = AsyncMock()
+            ctx = MagicMock()
+            ctx.args = []
+            with patch("config.get_current_date", return_value=date(2026, 11, 24)):
+                await approval.approve_command(cmd_up, ctx)
+            self.assertIn("Only the assigned approver", cmd_up.effective_message.reply_text.call_args[0][0])
+
+        # Week must still be pending and unapproved
+        week_after = await db.get_week("2026-11-23", dorm_id=dorm_id)
+        self.assertEqual(week_after["final_status"], "pending")
+        self.assertEqual(week_after["photo_status"], "submitted")
+
+        # Assigned approver succeeds
+        ok_up = MagicMock()
+        ok_up.callback_query.data = f"approve_{dorm_id}_2026-11-23"
+        ok_up.callback_query.from_user.id = approver_id
+        ok_up.callback_query.message.photo = None
+        ok_up.callback_query.message.text = "Review"
+        ok_up.callback_query.answer = AsyncMock()
+        ok_up.callback_query.edit_message_text = AsyncMock()
+        await approval.approve_photo_callback(ok_up, MagicMock())
+        self.assertTrue(ok_up.callback_query.edit_message_text.called)
+
+    def test_pg_query_translation_compatibility(self):
+        """Verify SQLite SQL translates cleanly to PostgreSQL syntax without breaking string literals."""
+        q = "SELECT * FROM dorm_members WHERE dorm_id = ? AND name != 'why?' AND tag LIKE '%ok%'"
+        translated = db._sqlite_to_pg_query(q, escape_percent=True)
+        self.assertEqual(
+            translated,
+            "SELECT * FROM dorm_members WHERE dorm_id = %s AND name != 'why?' AND tag LIKE '%%ok%%'"
+        )
+        ddl = "CREATE TABLE t (id INTEGER PRIMARY KEY AUTOINCREMENT, dorm_id BIGINT, created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP);"
+        pg_ddl = db._sqlite_to_pg_query(ddl)
+        self.assertIn("SERIAL PRIMARY KEY", pg_ddl)
+        self.assertIn("TIMESTAMPTZ", pg_ddl)
 
 if __name__ == "__main__":
     unittest.main()

@@ -4,10 +4,12 @@ Validates that the single-page dashboard and REST API endpoints correctly expose
 live bot status, dorm schedules, cleaners, leaderboards, and fines without errors.
 """
 
+from datetime import date
 from pathlib import Path
 import sys
 import tempfile
 import unittest
+from unittest.mock import patch
 
 # Ensure root directory is on sys.path
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
@@ -75,7 +77,8 @@ class TestWebStatusDashboard(unittest.IsolatedAsyncioTestCase):
         self.assertIn("Public dorm listing is disabled", unauth_resp.json()["detail"])
 
         # 2. Authenticated with admin key returns full list
-        response = await self.client.get("/api/dorms", headers={"x-admin-key": str(config.ADMIN_ID)})
+        with patch("config.get_current_date", return_value=date(2026, 11, 24)):
+            response = await self.client.get("/api/dorms", headers={"x-admin-key": str(config.ADMIN_ID)})
         self.assertEqual(response.status_code, 200)
         data = response.json()
         self.assertIsInstance(data, list)
@@ -138,7 +141,8 @@ class TestWebStatusDashboard(unittest.IsolatedAsyncioTestCase):
 
     async def test_dorm_detail_api(self):
         """GET /api/dorms/{dorm_id} returns detailed schedule, leaderboard, and fines."""
-        response = await self.client.get(f"/api/dorms/{config.DEFAULT_GROUP_ID}")
+        with patch("config.get_current_date", return_value=date(2026, 11, 24)):
+            response = await self.client.get(f"/api/dorms/{config.DEFAULT_GROUP_ID}")
         self.assertEqual(response.status_code, 200)
         data = response.json()
 
@@ -196,20 +200,21 @@ class TestWebStatusDashboard(unittest.IsolatedAsyncioTestCase):
         m_map = {m["user_id"]: m["name"] for m in members}
 
         from scheduler import get_dorm_week_info
-        week_info = get_dorm_week_info(d, pairs, m_map)
+        with patch("config.get_current_date", return_value=date(2026, 11, 24)):
+            week_info = get_dorm_week_info(d, pairs, m_map)
 
-        # Mark week photo submitted and approved
-        await db.submit_photo(week_info.week_start, "photo_xyz123", week_info.cleaner1_id, dorm_id=dorm_id)
-        await db.update_photo_status(
-            week_info.week_start,
-            status="approved",
-            final_status="completed",
-            dorm_id=dorm_id,
-            rating=5,
-            review_text="Sparkling clean! 5-star hotel standard."
-        )
+            # Mark week photo submitted and approved
+            await db.submit_photo(week_info.week_start, "photo_xyz123", week_info.cleaner1_id, dorm_id=dorm_id)
+            await db.update_photo_status(
+                week_info.week_start,
+                status="approved",
+                final_status="completed",
+                dorm_id=dorm_id,
+                rating=5,
+                review_text="Sparkling clean! 5-star hotel standard."
+            )
 
-        res = await self.client.get("/api/dorms/default")
+            res = await self.client.get("/api/dorms/default")
         self.assertEqual(res.status_code, 200)
         data = res.json()
         cur = data["current_week"]

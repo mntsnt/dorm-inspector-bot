@@ -39,6 +39,22 @@ def _parse_callback_dorm_and_week(callback_data: str) -> Tuple[int, str]:
         return getattr(config, "DEFAULT_GROUP_ID", -1002378440774), parts[1]
     return 0, ""
 
+def _is_authorized_approver(user_id: int, week_record: dict, dorm: Optional[dict]) -> bool:
+    """Allow only the assigned approver (never a cleaner unless solo dorm) to review/approve."""
+    approver_id = week_record.get("approver_id")
+    if approver_id:
+        return user_id == approver_id
+    cleaner_ids = {
+        cid for cid in (
+            week_record.get("cleaner1_id"),
+            week_record.get("cleaner2_id"),
+            week_record.get("cleaner3_id"),
+        ) if cid
+    }
+    if user_id in cleaner_ids:
+        return False
+    return bool(dorm and user_id == dorm.get("admin_id")) or (user_id == getattr(config, "ADMIN_ID", 0))
+
 async def _notify_cleaner(
     context: ContextTypes.DEFAULT_TYPE,
     cleaner_id: int,
@@ -258,10 +274,9 @@ async def approve_photo_callback(update: Update, context: ContextTypes.DEFAULT_T
     approver = await db.get_dorm_member(dorm_id, approver_id)
     approver_name = approver["name"] if approver else f"ID {approver_id}"
 
-    is_admin = bool(dorm and user.id == dorm.get("admin_id")) or (user.id == getattr(config, "ADMIN_ID", 0))
-    if user.id != approver_id and not is_admin:
+    if not _is_authorized_approver(user.id, week_record, dorm):
         await query.answer(
-            f"Only the assigned approver ({approver_name}) or Admin can approve this.",
+            f"Only the assigned approver ({approver_name}) can approve this.",
             show_alert=True
         )
         return
@@ -370,10 +385,9 @@ async def rate_photo_callback(update: Update, context: ContextTypes.DEFAULT_TYPE
     approver = await db.get_dorm_member(dorm_id, approver_id)
     approver_name = approver["name"] if approver else f"ID {approver_id}"
 
-    is_admin = bool(dorm and user.id == dorm.get("admin_id")) or (user.id == getattr(config, "ADMIN_ID", 0))
-    if user.id != approver_id and not is_admin:
+    if not _is_authorized_approver(user.id, week_record, dorm):
         await query.answer(
-            f"Only the assigned approver ({approver_name}) or Admin can submit this rating.",
+            f"Only the assigned approver ({approver_name}) can submit this rating.",
             show_alert=True
         )
         return
@@ -454,10 +468,9 @@ async def reject_photo_callback(update: Update, context: ContextTypes.DEFAULT_TY
     approver = await db.get_dorm_member(dorm_id, approver_id)
     approver_name = approver["name"] if approver else f"ID {approver_id}"
 
-    is_admin = bool(dorm and user.id == dorm.get("admin_id")) or (user.id == getattr(config, "ADMIN_ID", 0))
-    if user.id != approver_id and not is_admin:
+    if not _is_authorized_approver(user.id, week_record, dorm):
         await query.answer(
-            f"Only the assigned approver ({approver_name}) or Admin can reject this.",
+            f"Only the assigned approver ({approver_name}) can reject this.",
             show_alert=True
         )
         return
@@ -558,10 +571,9 @@ async def confirm_cleaned_callback(update: Update, context: ContextTypes.DEFAULT
     approver = await db.get_dorm_member(dorm_id, approver_id)
     approver_name = approver["name"] if approver else f"ID {approver_id}"
 
-    is_admin = bool(dorm and user.id == dorm.get("admin_id")) or (user.id == getattr(config, "ADMIN_ID", 0))
-    if user.id != approver_id and not is_admin:
+    if not _is_authorized_approver(user.id, week_record, dorm):
         await query.answer(
-            f"Only the assigned approver ({approver_name}) or Admin can confirm this.",
+            f"Only the assigned approver ({approver_name}) can confirm this.",
             show_alert=True
         )
         return
@@ -682,10 +694,9 @@ async def confirm_not_cleaned_callback(update: Update, context: ContextTypes.DEF
     approver = await db.get_dorm_member(dorm_id, approver_id)
     approver_name = approver["name"] if approver else f"ID {approver_id}"
 
-    is_admin = bool(dorm and user.id == dorm.get("admin_id")) or (user.id == getattr(config, "ADMIN_ID", 0))
-    if user.id != approver_id and not is_admin:
+    if not _is_authorized_approver(user.id, week_record, dorm):
         await query.answer(
-            f"Only the assigned approver ({approver_name}) or Admin can confirm this.",
+            f"Only the assigned approver ({approver_name}) can confirm this.",
             show_alert=True
         )
         return
@@ -814,11 +825,10 @@ async def approve_command(update: Update, context: ContextTypes.DEFAULT_TYPE) ->
 
     approver_id = week_record["approver_id"]
     is_approver = (user.id == approver_id)
-    is_admin = (user.id == admin_id or user.id == getattr(config, "ADMIN_ID", 0))
 
-    if not is_approver and not is_admin:
+    if not _is_authorized_approver(user.id, week_record, dorm):
         approver_name = members_by_id.get(approver_id, f"ID {approver_id}")
-        await msg.reply_text(f"⛔ Only the assigned approver ({approver_name}) or Dorm Admin can approve cleaning.")
+        await msg.reply_text(f"⛔ Only the assigned approver ({approver_name}) can approve cleaning.")
         return
     if week_record.get("final_status") != "pending" or week_record.get("photo_status") != "submitted":
         await msg.reply_text("There is no pending cleaning photo to approve. Cleaners must submit a photo first.")

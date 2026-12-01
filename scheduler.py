@@ -579,7 +579,8 @@ async def send_dorm_friday_check(
             "Please review it now. If it remains pending 24 hours after submission, the bot will auto-approve it at 3 stars.",
             reply_markup=review_keyboard,
             dorm_id=dorm_id,
-            topic_id=topic_id
+            topic_id=topic_id,
+            allow_group_fallback=False,
         )
         return True
 

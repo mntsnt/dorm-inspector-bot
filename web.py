@@ -143,9 +143,23 @@ async def _get_review_context(
     week_record = await db.get_week(week_info.week_start, dorm_id=dorm["dorm_id"])
     if not week_record:
         raise HTTPException(status_code=404, detail="Cleaning week not found.")
-    is_approver_or_admin = user_id in (week_record.get("approver_id"), dorm.get("admin_id"))
-    if not is_approver_or_admin and user_id != getattr(config, "ADMIN_ID", 0):
-        raise HTTPException(status_code=403, detail="Only the assigned approver or dorm admin can review this photo.")
+    approver_id = week_record.get("approver_id")
+    if approver_id:
+        is_authorized = (user_id == approver_id)
+    else:
+        cleaner_ids = {
+            cid for cid in (
+                week_record.get("cleaner1_id"),
+                week_record.get("cleaner2_id"),
+                week_record.get("cleaner3_id"),
+            ) if cid
+        }
+        is_authorized = (
+            user_id not in cleaner_ids
+            and user_id in (dorm.get("admin_id"), getattr(config, "ADMIN_ID", 0))
+        )
+    if not is_authorized:
+        raise HTTPException(status_code=403, detail="Only the assigned approver can review this photo.")
     return dorm, week_info, week_record
 
 @app.on_event("startup")
@@ -213,7 +227,7 @@ async def get_system_status() -> Dict[str, Any]:
         "current_date": config.get_current_date().strftime("%A, %b %d, %Y"),
         "timezone": str(config.TIMEZONE),
         "database": {
-            "engine": "SQLite WAL (Concurrent Multi-Tenant)",
+            "engine": "PostgreSQL (Persistent Cloud Database)" if db.is_postgres() else "SQLite WAL (Concurrent Multi-Tenant)",
             "status": "connected"
         },
         "stats": {

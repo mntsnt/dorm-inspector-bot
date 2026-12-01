@@ -444,41 +444,8 @@ async def photo_message_handler(update: Update, context: ContextTypes.DEFAULT_TY
         ]
     ])
 
-    if is_group:
-        # If posted directly in the group, reply with approval buttons for Approver/Admin right in the group!
-        group_caption = (
-            f"📸 **Cleaning Photo Submitted by {submitter_name}!**\n"
-            f"Cleaned at: **{cleaned_at}**\n\n"
-            f"Cleaners: **{c_disp}**\n"
-            f"Waiting for **{approver_name}** (or Admin) to review:"
-        )
-        try:
-            await update.message.reply_text(
-                group_caption,
-                reply_markup=approver_keyboard,
-                parse_mode=ParseMode.MARKDOWN
-            )
-        except Exception as e:
-            logger.error("Failed to post submission acknowledge in group: %s", e)
-    else:
-        # Forward/send photo to the dorm group chat
-        group_caption = (
-            f"Cleaned by **{c_disp}** (sent by {submitter_name}) at **{cleaned_at}**.\n"
-            f"Waiting for **{approver_name}** to approve. One photo covers all assigned cleaners."
-        )
-        try:
-            await context.bot.send_photo(
-                chat_id=dorm_id,
-                message_thread_id=topic_id,
-                photo=photo_file_id,
-                caption=group_caption,
-                reply_markup=approver_keyboard,
-                parse_mode=ParseMode.MARKDOWN
-            )
-        except Exception as e:
-            logger.error("Failed to send photo to group %s: %s", dorm_id, e)
-
-    # Send photo with Approve / Reject buttons in private DM to the Approver
+    # Send photo with Approve / Reject buttons ONLY in private DM to the assigned Approver
+    approver_dm_sent = False
     if approver_id:
         approver_caption = (
             f"Photo submitted by **{submitter_name}** for **{c_disp}** ({dorm['dorm_name']}).\n"
@@ -493,24 +460,65 @@ async def photo_message_handler(update: Update, context: ContextTypes.DEFAULT_TY
                 reply_markup=approver_keyboard,
                 parse_mode=ParseMode.MARKDOWN
             )
+            approver_dm_sent = True
         except TelegramError as te:
             logger.warning("Could not send review photo to approver %s: %s", approver_id, te)
-            if not is_group:
-                from scheduler import send_dm_with_fallback
-                await send_dm_with_fallback(
-                    context, approver_id, approver_name,
-                    f"Photo sent by **{c_disp}**. Please check and reply.",
-                    reply_markup=approver_keyboard,
-                    dorm_id=dorm_id,
-                    topic_id=topic_id
-                )
+
+    # Notify group with status text ONLY (never expose photo or Approve/Reject buttons in group before approval)
+    if is_group:
+        if approver_dm_sent:
+            group_notice = (
+                f"📸 **Cleaning Photo Received** (from {submitter_name} for **{c_disp}**, {cleaned_at}).\n"
+                f"Sent privately to **{approver_name}** for approval."
+            )
+        else:
+            bot_info = await context.bot.get_me()
+            bot_user = bot_info.username or "the bot"
+            group_notice = (
+                f"📸 **Cleaning Photo Received** (from {submitter_name} for **{c_disp}**, {cleaned_at}).\n"
+                f"⚠️ Could not DM **{approver_name}** directly. **{approver_name}**, please message @{bot_user} "
+                "with /start or review on the dashboard to approve."
+            )
+        try:
+            await update.message.reply_text(group_notice, parse_mode=ParseMode.MARKDOWN)
+        except Exception as e:
+            logger.error("Failed to post submission acknowledgement in group: %s", e)
+    else:
+        if approver_dm_sent:
+            group_notice = (
+                f"📸 **{c_disp}** submitted cleaning proof at **{cleaned_at}**.\n"
+                f"Sent privately to **{approver_name}** for approval."
+            )
+        else:
+            bot_info = await context.bot.get_me()
+            bot_user = bot_info.username or "the bot"
+            group_notice = (
+                f"📸 **{c_disp}** submitted cleaning proof at **{cleaned_at}**.\n"
+                f"⚠️ Could not DM **{approver_name}** directly. **{approver_name}**, please message @{bot_user} "
+                "with /start or review on the dashboard to approve."
+            )
+        try:
+            await context.bot.send_message(
+                chat_id=dorm_id,
+                message_thread_id=topic_id,
+                text=group_notice,
+                parse_mode=ParseMode.MARKDOWN
+            )
+        except Exception as e:
+            logger.error("Failed to send submission notice to group %s: %s", dorm_id, e)
 
     # Confirm to cleaner in DM if triggered in DM
     if not is_group:
-        reply_text = (
-            f"Photo received! One photo is enough for all assigned cleaners. "
-            f"It was sent to the group and to **{approver_name}** for review."
-        )
+        if approver_dm_sent:
+            reply_text = (
+                f"Photo received! One photo is enough for all assigned cleaners. "
+                f"It was sent privately to **{approver_name}** for review."
+            )
+        else:
+            reply_text = (
+                f"Photo received! One photo is enough for all assigned cleaners. "
+                f"Could not DM **{approver_name}** directly, so they were notified in the group to start the bot or use the dashboard."
+            )
         await update.message.reply_text(reply_text, parse_mode=ParseMode.MARKDOWN)
 
 # ---------------------------------------------------------------------------

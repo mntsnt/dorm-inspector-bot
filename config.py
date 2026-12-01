@@ -276,6 +276,7 @@ if "dorm-inspector-bot" in _raw_dash or not _raw_dash.startswith("http"):
 DASHBOARD_URL = _raw_dash
 
 DB_PATH = BASE_DIR / os.getenv("DB_NAME", "dorm_inspector.db")
+DATABASE_URL = os.getenv("DATABASE_URL", "").strip().strip('"').strip("'")
 
 # Helper map for weekday names to Python weekday index (0=Monday, 6=Sunday)
 DAY_MAP_PYTHON = {

@@ -6,19 +6,193 @@ Provides 100% persistence across restarts, ACID transactions, and idempotency.
 """
 
 import asyncio
-from datetime import datetime, timedelta
+from datetime import date, datetime, timedelta
 import logging
+import os
 from pathlib import Path
 import random
+import re
 import sqlite3
 import sys
-from typing import Any, Dict, List, Optional, Tuple
+from typing import Any, Dict, List, Optional, Tuple, Union
 
 import config
 
 logger = logging.getLogger(__name__)
 
 DB_PATH = config.DB_PATH
+
+_pg_pool: Optional[Any] = None
+_pg_checked: bool = False
+
+def is_postgres() -> bool:
+    """Return True if PostgreSQL is configured via DATABASE_URL and reachable."""
+    global _pg_pool, _pg_checked
+    # Always use isolated SQLite when unit tests redirect db.DB_PATH
+    if DB_PATH != config.DB_PATH:
+        return False
+    if _pg_checked:
+        return _pg_pool is not None
+    db_url = getattr(config, "DATABASE_URL", "") or os.getenv("DATABASE_URL", "").strip().strip('"').strip("'")
+    if not db_url or not (db_url.startswith("postgres://") or db_url.startswith("postgresql://")):
+        _pg_checked = True
+        _pg_pool = None
+        return False
+    try:
+        import psycopg2
+        from psycopg2 import pool
+        probe = psycopg2.connect(db_url, connect_timeout=3)
+        probe.close()
+        _pg_pool = pool.ThreadedConnectionPool(minconn=1, maxconn=15, dsn=db_url)
+        _pg_checked = True
+        host_disp = db_url.split("@")[-1] if "@" in db_url else "configured host"
+        logger.info("Database engine: PostgreSQL connected (%s)", host_disp)
+        return True
+    except Exception as e:
+        host_disp = db_url.split("@")[-1] if "@" in db_url else "configured host"
+        logger.warning("Database engine: PostgreSQL unreachable at %s (%s). Falling back to SQLite WAL.", host_disp, e)
+        _pg_checked = True
+        _pg_pool = None
+        return False
+
+def _sqlite_to_pg_query(query: str, escape_percent: bool = False) -> str:
+    """Translate SQLite SQL syntax to PostgreSQL compatible SQL."""
+    parts = []
+    in_quote = False
+    for char in query:
+        if char == "'":
+            in_quote = not in_quote
+            parts.append(char)
+        elif char == "?" and not in_quote:
+            parts.append("%s")
+        elif char == "%" and escape_percent:
+            parts.append("%%")
+        else:
+            parts.append(char)
+    sql = "".join(parts)
+    sql = re.sub(r"\bINTEGER\s+PRIMARY\s+KEY\s+AUTOINCREMENT\b", "SERIAL PRIMARY KEY", sql, flags=re.IGNORECASE)
+    sql = re.sub(r"\bBIGINT\s+PRIMARY\s+KEY\s+AUTOINCREMENT\b", "BIGSERIAL PRIMARY KEY", sql, flags=re.IGNORECASE)
+    sql = re.sub(r"\bTIMESTAMP\b", "TIMESTAMPTZ", sql, flags=re.IGNORECASE)
+    return sql
+
+def _normalize_pg_row(row: Any) -> Optional[Dict[str, Any]]:
+    if row is None:
+        return None
+    out: Dict[str, Any] = {}
+    for k, v in dict(row).items():
+        if isinstance(v, (datetime, date)):
+            out[k] = v.isoformat()
+        else:
+            out[k] = v
+    return out
+
+class _PgCursorWrapper:
+    def __init__(self, cursor):
+        self._cursor = cursor
+        self.lastrowid = None
+
+    def execute(self, query: str, params: Optional[Union[tuple, list]] = None):
+        q_strip = query.strip()
+        if q_strip.upper().startswith("PRAGMA"):
+            if "table_info" in q_strip.lower():
+                m = re.search(r"table_info\s*\(\s*['\"]?(\w+)['\"]?\s*\)", q_strip, re.IGNORECASE)
+                if m:
+                    tbl = m.group(1).lower()
+                    self._cursor.execute(
+                        "SELECT column_name AS name FROM information_schema.columns "
+                        "WHERE table_schema = current_schema() AND table_name = %s;",
+                        (tbl,),
+                    )
+            return self
+
+        has_params = params is not None
+        sql = _sqlite_to_pg_query(query, escape_percent=has_params)
+
+        if "INSERT INTO swap_requests" in sql and "RETURNING" not in sql.upper():
+            sql = sql.rstrip("; \t\n") + " RETURNING id;"
+
+        if has_params:
+            self._cursor.execute(sql, tuple(params))
+        else:
+            self._cursor.execute(sql)
+
+        if "RETURNING id" in sql:
+            try:
+                row = self._cursor.fetchone()
+                if row is not None:
+                    self.lastrowid = row.get("id") if isinstance(row, dict) else row[0]
+            except Exception:
+                pass
+        return self
+
+    def fetchone(self):
+        return _normalize_pg_row(self._cursor.fetchone())
+
+    def fetchall(self):
+        return [_normalize_pg_row(r) for r in self._cursor.fetchall()]
+
+    @property
+    def rowcount(self):
+        return self._cursor.rowcount
+
+    def __iter__(self):
+        for row in self._cursor:
+            yield _normalize_pg_row(row)
+
+class _PgConnectionWrapper:
+    def __init__(self, raw_conn):
+        self.raw_conn = raw_conn
+
+    def cursor(self):
+        from psycopg2.extras import RealDictCursor
+        return _PgCursorWrapper(self.raw_conn.cursor(cursor_factory=RealDictCursor))
+
+    def execute(self, query: str, params: Optional[Union[tuple, list]] = None):
+        cur = self.cursor()
+        return cur.execute(query, params)
+
+    def commit(self):
+        self.raw_conn.commit()
+
+    def rollback(self):
+        self.raw_conn.rollback()
+
+class _PgConnectionContext:
+    def __init__(self, pg_pool):
+        self.pool = pg_pool
+        self.raw_conn = None
+
+    def __enter__(self):
+        conn = self.pool.getconn()
+        try:
+            if getattr(conn, "closed", 0) != 0:
+                raise RuntimeError("Closed connection")
+            with conn.cursor() as cur:
+                cur.execute("SELECT 1;")
+        except Exception:
+            try:
+                self.pool.putconn(conn, close=True)
+            except Exception:
+                pass
+            conn = self.pool.getconn()
+        self.raw_conn = conn
+        return _PgConnectionWrapper(self.raw_conn)
+
+    def __exit__(self, exc_type, exc_val, exc_tb):
+        if self.raw_conn is not None:
+            discard = False
+            try:
+                if exc_type is not None:
+                    self.raw_conn.rollback()
+                else:
+                    self.raw_conn.commit()
+            except Exception:
+                discard = True
+            finally:
+                try:
+                    self.pool.putconn(self.raw_conn, close=discard)
+                except Exception:
+                    pass
 
 class _DBConnectionContext:
     def __init__(self, db_path: Optional[Path] = None):
@@ -39,7 +213,11 @@ class _DBConnectionContext:
             self.conn.close()
 
 def _get_connection(db_path: Optional[Path] = None):
-    """Create and configure a managed SQLite connection context."""
+    """Create a managed PostgreSQL (if configured) or SQLite connection context."""
+    if db_path is not None:
+        return _DBConnectionContext(db_path)
+    if is_postgres() and _pg_pool is not None:
+        return _PgConnectionContext(_pg_pool)
     return _DBConnectionContext(db_path)
 
 # ---------------------------------------------------------------------------
@@ -85,15 +263,15 @@ def _generate_unique_dorm_code_sync(cursor, dorm_id: Optional[int] = None) -> st
 def _init_db_sync(db_path: Optional[Path] = None) -> None:
     """Synchronous schema initialization with automatic column migrations."""
     target_path = db_path if db_path is not None else DB_PATH
-    with _get_connection(target_path) as conn:
+    with _get_connection(db_path) as conn:
         cursor = conn.cursor()
 
         # 1. Dorms Table (Each Telegram Group / Topic is a Dorm)
         cursor.execute("""
             CREATE TABLE IF NOT EXISTS dorms (
-                dorm_id INTEGER PRIMARY KEY,
-                topic_id INTEGER,
-                admin_id INTEGER NOT NULL,
+                dorm_id BIGINT PRIMARY KEY,
+                topic_id BIGINT,
+                admin_id BIGINT NOT NULL,
                 dorm_name TEXT NOT NULL,
                 fine_amount INTEGER DEFAULT 100,
                 start_date TEXT NOT NULL,
@@ -110,9 +288,9 @@ def _init_db_sync(db_path: Optional[Path] = None) -> None:
         # 2. Users Table (Tracks global chat_id from /start for private DMs)
         cursor.execute("""
             CREATE TABLE IF NOT EXISTS users (
-                user_id INTEGER PRIMARY KEY,
+                user_id BIGINT PRIMARY KEY,
                 name TEXT NOT NULL,
-                chat_id INTEGER,
+                chat_id BIGINT,
                 username TEXT,
                 updated_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
             );
@@ -121,10 +299,10 @@ def _init_db_sync(db_path: Optional[Path] = None) -> None:
         # 3. Dorm Members Table (Scoping members to specific dorms)
         cursor.execute("""
             CREATE TABLE IF NOT EXISTS dorm_members (
-                dorm_id INTEGER NOT NULL,
-                user_id INTEGER NOT NULL,
+                dorm_id BIGINT NOT NULL,
+                user_id BIGINT NOT NULL,
                 name TEXT NOT NULL,
-                chat_id INTEGER,
+                chat_id BIGINT,
                 username TEXT,
                 is_admin INTEGER DEFAULT 0,
                 pair_number INTEGER,
@@ -138,11 +316,11 @@ def _init_db_sync(db_path: Optional[Path] = None) -> None:
         cursor.execute("""
             CREATE TABLE IF NOT EXISTS dorm_pairs (
                 id INTEGER PRIMARY KEY AUTOINCREMENT,
-                dorm_id INTEGER NOT NULL,
+                dorm_id BIGINT NOT NULL,
                 pair_number INTEGER NOT NULL,
-                cleaner1_id INTEGER NOT NULL,
-                cleaner2_id INTEGER NOT NULL,
-                cleaner3_id INTEGER DEFAULT 0,
+                cleaner1_id BIGINT NOT NULL,
+                cleaner2_id BIGINT NOT NULL,
+                cleaner3_id BIGINT DEFAULT 0,
                 created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
                 UNIQUE(dorm_id, pair_number)
             );
@@ -152,12 +330,12 @@ def _init_db_sync(db_path: Optional[Path] = None) -> None:
         cursor.execute("""
             CREATE TABLE IF NOT EXISTS weeks (
                 week_start TEXT NOT NULL,
-                dorm_id INTEGER DEFAULT 0,
+                dorm_id BIGINT DEFAULT 0,
                 week_number INTEGER NOT NULL,
-                cleaner1_id INTEGER NOT NULL,
-                cleaner2_id INTEGER NOT NULL,
-                cleaner3_id INTEGER DEFAULT 0,
-                approver_id INTEGER NOT NULL,
+                cleaner1_id BIGINT NOT NULL,
+                cleaner2_id BIGINT NOT NULL,
+                cleaner3_id BIGINT DEFAULT 0,
+                approver_id BIGINT NOT NULL,
                 announced INTEGER DEFAULT 0,
                 announced_at TIMESTAMP,
                 announcement_claimed_at TIMESTAMP,
@@ -167,7 +345,7 @@ def _init_db_sync(db_path: Optional[Path] = None) -> None:
                 done_reported_at TIMESTAMP,
                 photo_file_id TEXT,
                 photo_submitted_at TIMESTAMP,
-                photo_submitted_by INTEGER,
+                photo_submitted_by BIGINT,
                 photo_status TEXT DEFAULT 'none',
                 rating INTEGER DEFAULT 5,
                 review_text TEXT,
@@ -191,13 +369,13 @@ def _init_db_sync(db_path: Optional[Path] = None) -> None:
         cursor.execute("PRAGMA table_info(weeks);")
         week_cols = [r["name"] for r in cursor.fetchall()]
         if "dorm_id" not in week_cols:
-            cursor.execute("ALTER TABLE weeks ADD COLUMN dorm_id INTEGER DEFAULT 0;")
+            cursor.execute("ALTER TABLE weeks ADD COLUMN dorm_id BIGINT DEFAULT 0;")
         if "rating" not in week_cols:
             cursor.execute("ALTER TABLE weeks ADD COLUMN rating INTEGER DEFAULT 5;")
         if "review_text" not in week_cols:
             cursor.execute("ALTER TABLE weeks ADD COLUMN review_text TEXT;")
         if "cleaner3_id" not in week_cols:
-            cursor.execute("ALTER TABLE weeks ADD COLUMN cleaner3_id INTEGER DEFAULT 0;")
+            cursor.execute("ALTER TABLE weeks ADD COLUMN cleaner3_id BIGINT DEFAULT 0;")
         if "cleaner3_response" not in week_cols:
             cursor.execute("ALTER TABLE weeks ADD COLUMN cleaner3_response TEXT;")
         if "announcement_claimed_at" not in week_cols:
@@ -213,7 +391,7 @@ def _init_db_sync(db_path: Optional[Path] = None) -> None:
         cursor.execute("PRAGMA table_info(dorm_pairs);")
         dp_cols = [r["name"] for r in cursor.fetchall()]
         if "cleaner3_id" not in dp_cols:
-            cursor.execute("ALTER TABLE dorm_pairs ADD COLUMN cleaner3_id INTEGER DEFAULT 0;")
+            cursor.execute("ALTER TABLE dorm_pairs ADD COLUMN cleaner3_id BIGINT DEFAULT 0;")
 
         # Migration check: Ensure tsidat_balance exists on dorm_members table
         cursor.execute("PRAGMA table_info(dorm_members);")
@@ -249,15 +427,15 @@ def _init_db_sync(db_path: Optional[Path] = None) -> None:
         cursor.execute("""
             CREATE TABLE IF NOT EXISTS fines (
                 id INTEGER PRIMARY KEY AUTOINCREMENT,
-                dorm_id INTEGER DEFAULT 0,
+                dorm_id BIGINT DEFAULT 0,
                 week_start TEXT NOT NULL,
-                user_id INTEGER NOT NULL,
+                user_id BIGINT NOT NULL,
                 user_name TEXT NOT NULL,
                 amount INTEGER NOT NULL,
                 status TEXT NOT NULL DEFAULT 'unpaid',
                 created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
                 paid_at TIMESTAMP,
-                marked_paid_by INTEGER,
+                marked_paid_by BIGINT,
                 UNIQUE(dorm_id, week_start, user_id)
             );
         """)
@@ -266,7 +444,7 @@ def _init_db_sync(db_path: Optional[Path] = None) -> None:
         cursor.execute("PRAGMA table_info(fines);")
         fine_cols = [r["name"] for r in cursor.fetchall()]
         if "dorm_id" not in fine_cols:
-            cursor.execute("ALTER TABLE fines ADD COLUMN dorm_id INTEGER DEFAULT 0;")
+            cursor.execute("ALTER TABLE fines ADD COLUMN dorm_id BIGINT DEFAULT 0;")
 
         # 7. System Settings Key-Value Store
         cursor.execute("""
@@ -281,10 +459,10 @@ def _init_db_sync(db_path: Optional[Path] = None) -> None:
         cursor.execute("""
             CREATE TABLE IF NOT EXISTS swap_requests (
                 id INTEGER PRIMARY KEY AUTOINCREMENT,
-                dorm_id INTEGER NOT NULL,
+                dorm_id BIGINT NOT NULL,
                 week_start TEXT NOT NULL,
-                requester_id INTEGER NOT NULL,
-                target_id INTEGER NOT NULL,
+                requester_id BIGINT NOT NULL,
+                target_id BIGINT NOT NULL,
                 status TEXT DEFAULT 'pending',
                 created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
             );
@@ -294,9 +472,9 @@ def _init_db_sync(db_path: Optional[Path] = None) -> None:
         cursor.execute("""
             CREATE TABLE IF NOT EXISTS ai_chat_history (
                 id INTEGER PRIMARY KEY AUTOINCREMENT,
-                dorm_id INTEGER NOT NULL,
-                chat_id INTEGER NOT NULL,
-                user_id INTEGER NOT NULL,
+                dorm_id BIGINT NOT NULL,
+                chat_id BIGINT NOT NULL,
+                user_id BIGINT NOT NULL,
                 user_name TEXT NOT NULL,
                 role TEXT NOT NULL,
                 content TEXT NOT NULL,
@@ -307,7 +485,8 @@ def _init_db_sync(db_path: Optional[Path] = None) -> None:
         cursor.execute("CREATE INDEX IF NOT EXISTS idx_ai_history_dorm ON ai_chat_history(dorm_id, id);")
 
         conn.commit()
-    logger.info("Database schema initialized and verified successfully at %s", target_path)
+    engine_label = "PostgreSQL" if (db_path is None and is_postgres()) else str(target_path)
+    logger.info("Database schema initialized and verified successfully (%s)", engine_label)
 
 async def init_db(db_path: Optional[Path] = None) -> None:
     """Async wrapper for initializing the database."""
@@ -1608,8 +1787,9 @@ def _create_fines_sync(
         for cid, cname in cleaners:
             if cid:
                 cursor.execute("""
-                    INSERT OR IGNORE INTO fines (dorm_id, week_start, user_id, user_name, amount, status)
-                    VALUES (?, ?, ?, ?, ?, 'unpaid');
+                    INSERT INTO fines (dorm_id, week_start, user_id, user_name, amount, status)
+                    VALUES (?, ?, ?, ?, ?, 'unpaid')
+                    ON CONFLICT (dorm_id, week_start, user_id) DO NOTHING;
                 """, (dorm_id, week_start, cid, cname, fine_each))
 
         conn.commit()
@@ -1683,8 +1863,9 @@ def _finalize_week_fined_sync(
             cleaner_names.append(cleaner_name)
             fine_amounts.append(fine_amount)
             cursor.execute("""
-                INSERT OR IGNORE INTO fines (dorm_id, week_start, user_id, user_name, amount, status)
-                VALUES (?, ?, ?, ?, ?, 'unpaid');
+                INSERT INTO fines (dorm_id, week_start, user_id, user_name, amount, status)
+                VALUES (?, ?, ?, ?, ?, 'unpaid')
+                ON CONFLICT (dorm_id, week_start, user_id) DO NOTHING;
             """, (target_id, week_start, cleaner_id, cleaner_name, fine_amount))
 
         conn.commit()
@@ -2117,8 +2298,8 @@ def _seed_default_dorm_sync() -> None:
             """, (group_id,))
 
         if not is_test_run:
-            conn.execute("UPDATE dorm_members SET tsidat_balance = MAX(COALESCE(tsidat_balance, 0), 25) WHERE dorm_id = ? AND user_id IN (7220854785, 1758752115);", (group_id,))
-            conn.execute("UPDATE dorm_members SET tsidat_balance = MAX(COALESCE(tsidat_balance, 0), 5) WHERE dorm_id = ? AND user_id = 1359460823;", (group_id,))
+            conn.execute("UPDATE dorm_members SET tsidat_balance = CASE WHEN COALESCE(tsidat_balance, 0) < 25 THEN 25 ELSE tsidat_balance END WHERE dorm_id = ? AND user_id IN (7220854785, 1758752115);", (group_id,))
+            conn.execute("UPDATE dorm_members SET tsidat_balance = CASE WHEN COALESCE(tsidat_balance, 0) < 5 THEN 5 ELSE tsidat_balance END WHERE dorm_id = ? AND user_id = 1359460823;", (group_id,))
 
         # Update legacy records in weeks and fines to have group_id
         conn.execute("UPDATE weeks SET dorm_id = ? WHERE dorm_id = 0", (group_id,))
