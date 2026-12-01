@@ -344,7 +344,11 @@ async def get_dorm_detail(dorm_identifier: str) -> Dict[str, Any]:
 
     current_date = config.get_current_date()
     week_info = get_dorm_week_info(dorm, pairs, members_by_id, target_date=current_date)
-    week_record = await db.get_week(week_info.week_start, dorm_id=dorm_id) if week_info else None
+    week_record = (
+        await db.ensure_active_week(dorm, pairs, members, week_info)
+        if (week_info and week_info.week_number >= 1)
+        else (await db.get_week(week_info.week_start, dorm_id=dorm_id) if week_info else None)
+    )
 
     # Current duty status determination
     approver_name = "Not yet assigned"

@@ -70,9 +70,32 @@ async def reject_non_member(update: Update) -> None:
         )
 
 async def _resolve_user_dorm(user_id: int) -> Optional[Dict[str, Any]]:
-    """Resolve the single active dorm for a user in private chat."""
+    """Resolve the active dorm for a user in private chat, prioritizing any dorm with pending duty."""
     user_dorms = await db.get_user_dorms(user_id)
     if user_dorms:
+        if len(user_dorms) > 1:
+            from scheduler import get_dorm_week_info
+            approver_dorm = None
+            for d in user_dorms:
+                d_id = d["dorm_id"]
+                pairs = await db.get_dorm_pairs(d_id)
+                members = await db.get_dorm_members(d_id)
+                m_map = {m["user_id"]: m["name"] for m in members}
+                w_info = get_dorm_week_info(d, pairs, m_map)
+                if not w_info or w_info.week_number < 1:
+                    continue
+                rec = await db.get_week(w_info.week_start, dorm_id=d_id)
+                c_ids = (
+                    [cid for cid in (rec["cleaner1_id"], rec.get("cleaner2_id", 0), rec.get("cleaner3_id", 0)) if cid]
+                    if rec else w_info.cleaner_ids
+                )
+                is_open = (not rec) or (rec.get("final_status") == "pending")
+                if is_open and user_id in c_ids:
+                    return d
+                if rec and rec.get("final_status") == "pending" and rec.get("approver_id") == user_id and not approver_dorm:
+                    approver_dorm = d
+            if approver_dorm:
+                return approver_dorm
         return user_dorms[0]
     default_gid = getattr(config, "DEFAULT_GROUP_ID", -1002378440774)
     if user_id == getattr(config, "ADMIN_ID", 6163528558):
@@ -354,7 +377,7 @@ async def get_status_content(user_id: Optional[int] = None, dorm_id: Optional[in
     from scheduler import get_dorm_week_info
     week_info = get_dorm_week_info(dorm, pairs, members_by_id)
 
-    week_record = await db.get_week(week_info.week_start, dorm_id=resolved_id) if (week_info and week_info.week_number >= 1) else None
+    week_record = await db.ensure_active_week(dorm, pairs, members, week_info) if (week_info and week_info.week_number >= 1) else None
     is_completed_duty = bool(week_record and (week_record.get("final_status") == "completed" or week_record.get("photo_status") == "approved"))
 
     is_cleaner = False

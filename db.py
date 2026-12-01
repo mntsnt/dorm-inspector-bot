@@ -1072,14 +1072,16 @@ async def get_dorm_member_by_name(dorm_id: Optional[int], name: str) -> Optional
     return await asyncio.to_thread(_get_dorm_member_by_name_sync, resolved_id, name)
 
 def _get_user_dorms_sync(user_id: int) -> List[Dict[str, Any]]:
+    default_gid = getattr(config, "DEFAULT_GROUP_ID", -1002378440774)
     with _get_connection() as conn:
         cursor = conn.cursor()
         cursor.execute("""
             SELECT d.*, m.is_admin AS user_is_admin, m.name AS member_name
             FROM dorms d
             JOIN dorm_members m ON d.dorm_id = m.dorm_id
-            WHERE m.user_id = ? AND d.status = 'active';
-        """, (user_id,))
+            WHERE m.user_id = ? AND d.status = 'active'
+            ORDER BY CASE WHEN d.dorm_id = ? THEN 0 ELSE 1 END, d.created_at ASC, d.dorm_id ASC;
+        """, (user_id, default_gid))
         return [dict(r) for r in cursor.fetchall()]
 
 async def get_user_dorms(user_id: int) -> List[Dict[str, Any]]:
@@ -1220,10 +1222,65 @@ async def get_or_create_week(
     return await asyncio.to_thread(
         _get_or_create_week_sync, week_start, week_number, cleaner1_id, cleaner2_id, eligible_approver_ids, resolved_id, cleaner3_id
     )
+
+def _set_week_approver_sync(week_start: str, approver_id: int, dorm_id: int = 0) -> bool:
+    default_gid = getattr(config, "DEFAULT_GROUP_ID", -1002378440774)
+    target_id = dorm_id if dorm_id not in (0, None) else default_gid
+    with _get_connection() as conn:
+        cursor = conn.execute("""
+            UPDATE weeks
+            SET approver_id = ?
+            WHERE week_start = ?
+              AND (dorm_id = ? OR (dorm_id = 0 AND ? = ?));
+        """, (approver_id, week_start, target_id, target_id, default_gid))
+        conn.commit()
+        return cursor.rowcount == 1
+
+async def set_week_approver(week_start: str, approver_id: int, dorm_id: Optional[int] = None) -> bool:
+    """Assign or update the approver for an existing week record."""
     resolved_id = _resolve_dorm_id(dorm_id)
-    return await asyncio.to_thread(
-        _get_or_create_week_sync, week_start, week_number, cleaner1_id, cleaner2_id, eligible_approver_ids, resolved_id
-    )
+    return await asyncio.to_thread(_set_week_approver_sync, week_start, approver_id, resolved_id)
+
+async def ensure_active_week(
+    dorm: Optional[Dict[str, Any]],
+    pairs: List[Dict[str, Any]],
+    members: List[Dict[str, Any]],
+    week_info: Any,
+) -> Optional[Dict[str, Any]]:
+    """Return the active week's DB record, creating it with an eligible approver if it does not exist yet."""
+    if not dorm or not week_info or getattr(week_info, "week_number", 0) < 1:
+        return None
+    dorm_id = dorm["dorm_id"]
+    existing = await get_week(week_info.week_start, dorm_id=dorm_id)
+    if existing and existing.get("approver_id"):
+        return existing
+    if not pairs or not members:
+        return existing
+
+    cleaner_ids = set(getattr(week_info, "cleaner_ids", ()) or ())
+    eligible_approver_ids = [
+        m["user_id"] for m in members
+        if m.get("user_id") and m["user_id"] not in cleaner_ids
+    ]
+    if not eligible_approver_ids:
+        eligible_approver_ids = [week_info.cleaner1_id] if getattr(week_info, "cleaner1_id", 0) else []
+    if not eligible_approver_ids:
+        return existing
+
+    if not existing:
+        return await get_or_create_week(
+            week_start=week_info.week_start,
+            week_number=week_info.week_number,
+            cleaner1_id=week_info.cleaner1_id,
+            cleaner2_id=week_info.cleaner2_id,
+            eligible_approver_ids=eligible_approver_ids,
+            dorm_id=dorm_id,
+            cleaner3_id=getattr(week_info, "cleaner3_id", 0),
+        )
+
+    chosen_id = random.choice(eligible_approver_ids)
+    await set_week_approver(week_info.week_start, chosen_id, dorm_id=dorm_id)
+    return await get_week(week_info.week_start, dorm_id=dorm_id)
 
 def _get_week_sync(week_start: str, dorm_id: int = 0) -> Optional[Dict[str, Any]]:
     default_gid = getattr(config, "DEFAULT_GROUP_ID", -1002378440774)
@@ -1433,6 +1490,34 @@ def _submit_photo_sync(week_start: str, file_id: str, user_id: int, dorm_id: int
 async def submit_photo(week_start: str, file_id: str, user_id: int, dorm_id: Optional[int] = None) -> bool:
     resolved_id = _resolve_dorm_id(dorm_id)
     return await asyncio.to_thread(_submit_photo_sync, week_start, file_id, user_id, resolved_id)
+
+def _resubmit_pending_photo_sync(week_start: str, file_id: str, user_id: int, dorm_id: int = 0) -> bool:
+    """Update the pending proof photo when the same submitter re-sends it before review."""
+    now_iso = config.get_current_time().isoformat()
+    default_gid = getattr(config, "DEFAULT_GROUP_ID", -1002378440774)
+    target_id = dorm_id if dorm_id not in (0, None) else default_gid
+    with _get_connection() as conn:
+        cursor = conn.execute("""
+            UPDATE weeks
+            SET photo_file_id = ?,
+                photo_submitted_at = ?,
+                done_reported = 1,
+                done_reported_at = COALESCE(done_reported_at, ?)
+            WHERE week_start = ?
+              AND (dorm_id = ? OR (dorm_id = 0 AND ? = ?))
+              AND final_status = 'pending'
+              AND photo_status = 'submitted'
+              AND photo_submitted_by = ?;
+        """, (
+            file_id, now_iso, now_iso, week_start,
+            target_id, target_id, default_gid, user_id
+        ))
+        conn.commit()
+        return cursor.rowcount == 1
+
+async def resubmit_pending_photo(week_start: str, file_id: str, user_id: int, dorm_id: Optional[int] = None) -> bool:
+    resolved_id = _resolve_dorm_id(dorm_id)
+    return await asyncio.to_thread(_resubmit_pending_photo_sync, week_start, file_id, user_id, resolved_id)
 
 def _update_photo_status_sync(
     week_start: str,
@@ -2298,6 +2383,24 @@ def _seed_default_dorm_sync() -> None:
         if not is_test_run:
             conn.execute("UPDATE dorm_members SET tsidat_balance = CASE WHEN COALESCE(tsidat_balance, 0) < 25 THEN 25 ELSE tsidat_balance END WHERE dorm_id = ? AND user_id IN (7220854785, 1758752115);", (group_id,))
             conn.execute("UPDATE dorm_members SET tsidat_balance = CASE WHEN COALESCE(tsidat_balance, 0) < 5 THEN 5 ELSE tsidat_balance END WHERE dorm_id = ? AND user_id = 1359460823;", (group_id,))
+
+            # Ensure Week 2 (2026-11-30: Hassan & Mintesnot, Approver: Yonatan) is preserved on fresh production DBs
+            cursor.execute("SELECT * FROM weeks WHERE dorm_id = ? AND week_start = ?", (group_id, "2026-11-30"))
+            row_w2 = cursor.fetchone()
+            if not row_w2:
+                conn.execute("""
+                    INSERT INTO weeks (
+                        dorm_id, week_start, week_number, cleaner1_id, cleaner2_id,
+                        approver_id, announced, reminder_sent, done_reported, photo_status,
+                        check_sent, final_status, timeout_processed, created_at
+                    )
+                    VALUES (?, '2026-11-30', 2, 1359460823, 6163528558, 5625992953, 1, 0, 0, 'none', 0, 'pending', 0, CURRENT_TIMESTAMP);
+                """, (group_id,))
+            elif not row_w2["approver_id"]:
+                conn.execute(
+                    "UPDATE weeks SET approver_id = 5625992953 WHERE dorm_id = ? AND week_start = '2026-11-30';",
+                    (group_id,)
+                )
 
         # Update legacy records in weeks and fines to have group_id
         conn.execute("UPDATE weeks SET dorm_id = ? WHERE dorm_id = 0", (group_id,))

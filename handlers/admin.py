@@ -366,12 +366,133 @@ async def announce_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -
         "This command will not repost the announcement or its images."
     )
 
+async def set_approver_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    """Admin command: /setapprover <name_or_id> to set this week's approver and forward any pending proof."""
+    user = update.effective_user
+    chat = update.effective_chat
+    msg = update.effective_message
+    if not user or not chat or not msg:
+        return
+
+    target_dorm_id: Optional[int] = None
+    if chat.type in ("group", "supergroup"):
+        target_dorm_id = chat.id
+    else:
+        user_dorms = await db.get_user_dorms(user.id)
+        admin_dorms = [d for d in user_dorms if d.get("user_is_admin") == 1 or d.get("admin_id") == user.id]
+        if admin_dorms:
+            target_dorm_id = admin_dorms[0]["dorm_id"]
+        elif user.id == getattr(config, "ADMIN_ID", 0):
+            target_dorm_id = getattr(config, "GROUP_ID", 0) or getattr(config, "DEFAULT_GROUP_ID", -1002378440774)
+
+    if not target_dorm_id:
+        await msg.reply_text("Could not determine which dorm to manage.")
+        return
+
+    dorm = await db.get_dorm(target_dorm_id)
+    if not dorm or not _is_dorm_admin(user.id, dorm, target_dorm_id):
+        await msg.reply_text("Only the dorm admin can set this week's approver.")
+        return
+
+    if not context.args:
+        await msg.reply_text("Usage: `/setapprover <member_name_or_id>`\nExample: `/setapprover Yonatan`", parse_mode=ParseMode.MARKDOWN)
+        return
+
+    target_input = " ".join(context.args).strip().lstrip("@")
+    target_member = None
+    if target_input.isdigit():
+        target_member = await db.get_dorm_member(target_dorm_id, int(target_input))
+    if not target_member:
+        target_member = await db.get_dorm_member_by_name(target_dorm_id, target_input)
+
+    if not target_member:
+        members = await db.get_dorm_members(target_dorm_id)
+        member_names = ", ".join(m["name"] for m in members) if members else "None"
+        await msg.reply_text(f"Member '{target_input}' not found in this dorm.\nMembers: {member_names}")
+        return
+
+    pairs = await db.get_dorm_pairs(target_dorm_id)
+    members = await db.get_dorm_members(target_dorm_id)
+    members_by_id = {m["user_id"]: m["name"] for m in members}
+
+    from scheduler import get_dorm_week_info
+    week_info = get_dorm_week_info(dorm, pairs, members_by_id)
+    if not week_info or week_info.week_number < 1:
+        await msg.reply_text("Cleaning duty has not started yet for this dorm.")
+        return
+
+    week_record = await db.ensure_active_week(dorm, pairs, members, week_info)
+    if not week_record:
+        await msg.reply_text("Could not load or initialize this week's record.")
+        return
+
+    cleaner_ids = [
+        cid for cid in (
+            week_record.get("cleaner1_id"),
+            week_record.get("cleaner2_id", 0),
+            week_record.get("cleaner3_id", 0),
+        ) if cid
+    ]
+    new_approver_id = target_member["user_id"]
+    new_approver_name = target_member["name"]
+    if len(members) > len(cleaner_ids) and new_approver_id in cleaner_ids:
+        await msg.reply_text(
+            f"❌ **{new_approver_name}** is an active cleaner this week ({week_info.cleaner_display}) and cannot be the approver.",
+            parse_mode=ParseMode.MARKDOWN,
+        )
+        return
+
+    await db.set_week_approver(week_info.week_start, new_approver_id, dorm_id=target_dorm_id)
+
+    forwarded_note = ""
+    if week_record.get("final_status") == "pending" and week_record.get("photo_status") == "submitted" and week_record.get("photo_file_id"):
+        from telegram import InlineKeyboardButton, InlineKeyboardMarkup
+        from handlers.cleaning import _send_review_media_to_approver
+        submitter_id = week_record.get("photo_submitted_by")
+        submitter_name = members_by_id.get(submitter_id, "Cleaner")
+        cleaned_at = config.format_local_datetime(
+            week_record.get("done_reported_at") or week_record.get("photo_submitted_at")
+        )
+        kb = InlineKeyboardMarkup([
+            [
+                InlineKeyboardButton("⭐ Approve", callback_data=f"approve_{target_dorm_id}_{week_info.week_start}"),
+                InlineKeyboardButton("❌ Reject", callback_data=f"reject_{target_dorm_id}_{week_info.week_start}"),
+            ]
+        ])
+        caption = (
+            f"Photo submitted by **{submitter_name}** for **{week_info.cleaner_display}** ({dorm['dorm_name']}).\n"
+            f"Cleaned at **{cleaned_at or 'time not recorded'}**.\n"
+            "One approved photo completes duty for the assigned cleaners. Please approve or reject:"
+        )
+        try:
+            await _send_review_media_to_approver(
+                context.bot,
+                approver_id=new_approver_id,
+                file_id=week_record["photo_file_id"],
+                is_document=False,
+                caption=caption,
+                reply_markup=kb,
+            )
+            forwarded_note = f"\n📸 Forwarded this week's pending photo directly to **{new_approver_name}** in DM."
+        except Exception as e:
+            logger.warning("Could not forward pending photo to new approver %s: %s", new_approver_id, e)
+            forwarded_note = (
+                f"\n⚠️ A photo is pending review, but I couldn't DM **{new_approver_name}** "
+                "(ask them to open the bot and press `/start` or use the dashboard)."
+            )
+
+    await msg.reply_text(
+        f"✅ Week #{week_info.week_number} approver set to **{new_approver_name}**.{forwarded_note}",
+        parse_mode=ParseMode.MARKDOWN,
+    )
+
 def register_admin_handlers(application: Application) -> None:
     """Attach admin command handlers."""
     application.add_handler(CommandHandler("markpaid", markpaid_command))
     application.add_handler(CommandHandler("paid", markpaid_command))
     application.add_handler(CommandHandler("pay", markpaid_command))
     application.add_handler(CommandHandler("setid", setid_command))
+    application.add_handler(CommandHandler("setapprover", set_approver_command))
     application.add_handler(CommandHandler("testgroup", testgroup_command))
     application.add_handler(CommandHandler("announce", announce_command))
     application.add_handler(CommandHandler("postannouncement", announce_command))

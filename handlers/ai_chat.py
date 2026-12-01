@@ -127,11 +127,10 @@ async def handle_ai_mention(update: Update, context: ContextTypes.DEFAULT_TYPE) 
             if not member and user.id != dorm.get("admin_id"):
                 return
     else:
-        user_dorms = await db.get_user_dorms(user.id)
-        if user_dorms:
-            dorm_id = user_dorms[0]["dorm_id"]
-        elif config.is_member(user.id) or user.id == getattr(config, "ADMIN_ID", 6163528558):
-            dorm_id = getattr(config, "DEFAULT_GROUP_ID", -1002378440774)
+        from handlers.commands import _resolve_user_dorm
+        resolved_dorm = await _resolve_user_dorm(user.id)
+        if resolved_dorm:
+            dorm_id = resolved_dorm["dorm_id"]
         else:
             return
 
@@ -198,11 +197,10 @@ async def inspector_command(update: Update, context: ContextTypes.DEFAULT_TYPE) 
                 await message.reply_text("You are not a member of this dorm.")
                 return
     else:
-        user_dorms = await db.get_user_dorms(user.id)
-        if user_dorms:
-            dorm_id = user_dorms[0]["dorm_id"]
-        elif config.is_member(user.id) or user.id == getattr(config, "ADMIN_ID", 6163528558):
-            dorm_id = getattr(config, "DEFAULT_GROUP_ID", -1002378440774)
+        from handlers.commands import _resolve_user_dorm
+        resolved_dorm = await _resolve_user_dorm(user.id)
+        if resolved_dorm:
+            dorm_id = resolved_dorm["dorm_id"]
         else:
             await message.reply_text("This bot is only for registered dorm members.")
             return

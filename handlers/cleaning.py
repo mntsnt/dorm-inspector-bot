@@ -76,14 +76,29 @@ async def _resolve_user_active_dorm(user_id: int) -> Optional[Tuple[Dict[str, An
         dorm = user_dorms[0]
         return dorm, None
 
-    # If user belongs to multiple dorms, prioritize the one where they are on duty this week
+    # If user belongs to multiple dorms, prioritize the one where they are on cleaning duty this week
+    from scheduler import get_dorm_week_info
     for dorm in user_dorms:
         d_id = dorm["dorm_id"]
-        # Check current history or active week
+        pairs = await db.get_dorm_pairs(d_id)
+        members = await db.get_dorm_members(d_id)
+        members_by_id = {m["user_id"]: m["name"] for m in members}
+        week_info = get_dorm_week_info(dorm, pairs, members_by_id)
+        if week_info and week_info.week_number >= 1:
+            rec = await db.get_week(week_info.week_start, dorm_id=d_id)
+            cleaner_ids = (
+                [cid for cid in (rec["cleaner1_id"], rec.get("cleaner2_id", 0), rec.get("cleaner3_id", 0)) if cid]
+                if rec else week_info.cleaner_ids
+            )
+            if (not rec or rec.get("final_status") == "pending") and user_id in cleaner_ids:
+                return dorm, rec
+
+    for dorm in user_dorms:
+        d_id = dorm["dorm_id"]
         history = await db.get_history(limit=1, dorm_id=d_id)
         if history and history[0].get("final_status") == "pending":
             rec = history[0]
-            if user_id in (rec.get("cleaner1_id"), rec.get("cleaner2_id")):
+            if user_id in (rec.get("cleaner1_id"), rec.get("cleaner2_id"), rec.get("cleaner3_id")):
                 return dorm, rec
 
     return user_dorms[0], None
@@ -307,11 +322,63 @@ async def handle_cleaner_done(
 # ---------------------------------------------------------------------------
 # Photo Message Handler
 # ---------------------------------------------------------------------------
+def _extract_image_submission(message) -> Tuple[Optional[str], bool]:
+    """Return (file_id, is_document) for a photo or image-document message."""
+    if getattr(message, "photo", None):
+        return message.photo[-1].file_id, False
+    doc = getattr(message, "document", None)
+    if doc and (getattr(doc, "mime_type", "") or "").lower().startswith("image/"):
+        return doc.file_id, True
+    return None, False
+
+async def _send_review_media_to_approver(
+    bot,
+    approver_id: int,
+    file_id: str,
+    is_document: bool,
+    caption: str,
+    reply_markup: InlineKeyboardMarkup,
+) -> None:
+    """Send submitted cleaning proof privately to the approver."""
+    if is_document:
+        await bot.send_document(
+            chat_id=approver_id,
+            document=file_id,
+            caption=caption,
+            reply_markup=reply_markup,
+            parse_mode=ParseMode.MARKDOWN,
+        )
+        return
+    try:
+        await bot.send_photo(
+            chat_id=approver_id,
+            photo=file_id,
+            caption=caption,
+            reply_markup=reply_markup,
+            parse_mode=ParseMode.MARKDOWN,
+        )
+    except BadRequest as br:
+        err_l = str(br).lower()
+        if "document" in err_l or "wrong type" in err_l:
+            await bot.send_document(
+                chat_id=approver_id,
+                document=file_id,
+                caption=caption,
+                reply_markup=reply_markup,
+                parse_mode=ParseMode.MARKDOWN,
+            )
+        else:
+            raise
+
 async def photo_message_handler(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     """Handle photos submitted by cleaners in private chat or in the dorm group/topic."""
     user = update.effective_user
     chat = update.effective_chat
-    if not user or not update.message or not update.message.photo:
+    if not user or not update.message:
+        return
+
+    photo_file_id, is_document = _extract_image_submission(update.message)
+    if not photo_file_id:
         return
 
     is_group = bool(chat and chat.type in ("group", "supergroup"))
@@ -353,10 +420,16 @@ async def photo_message_handler(update: Update, context: ContextTypes.DEFAULT_TY
             await update.message.reply_text("Cleaning duty has not started yet.")
         return
 
+    week_record = await db.ensure_active_week(dorm, pairs, members, week_info)
     caption = (update.message.caption or "").lower()
-    c1_id = week_info.cleaner1_id
-    c2_id = week_info.cleaner2_id
-    c3_id = getattr(week_info, "cleaner3_id", 0)
+    if week_record:
+        c1_id = week_record.get("cleaner1_id", 0)
+        c2_id = week_record.get("cleaner2_id", 0)
+        c3_id = week_record.get("cleaner3_id", 0)
+    else:
+        c1_id = week_info.cleaner1_id
+        c2_id = week_info.cleaner2_id
+        c3_id = getattr(week_info, "cleaner3_id", 0)
     cleaner_uids = [cid for cid in (c1_id, c2_id, c3_id) if cid]
 
     is_cleaner = user.id in cleaner_uids
@@ -365,25 +438,6 @@ async def photo_message_handler(update: Update, context: ContextTypes.DEFAULT_TY
     if is_group and not is_cleaner and not mentions_clean:
         # In a group, don't hijack unrelated photos from non-cleaners
         return
-
-    week_record = await db.get_week(week_info.week_start, dorm_id=dorm_id)
-    if not week_record:
-        eligible_approver_ids = [
-            m["user_id"] for m in members
-            if m["user_id"] not in week_info.cleaner_ids
-        ]
-        if not eligible_approver_ids:
-            eligible_approver_ids = [week_info.cleaner1_id]
-
-        week_record = await db.get_or_create_week(
-            week_start=week_info.week_start,
-            week_number=week_info.week_number,
-            cleaner1_id=week_info.cleaner1_id,
-            cleaner2_id=week_info.cleaner2_id,
-            eligible_approver_ids=eligible_approver_ids,
-            dorm_id=dorm_id,
-            cleaner3_id=week_info.cleaner3_id,
-        )
 
     if not is_cleaner:
         disp = week_info.cleaner_display
@@ -394,6 +448,10 @@ async def photo_message_handler(update: Update, context: ContextTypes.DEFAULT_TY
         )
         return
 
+    if not week_record:
+        await update.message.reply_text("Could not initialize this week's schedule. Please try again.")
+        return
+
     if week_record.get("final_status") != "pending":
         if not is_group:
             await update.message.reply_text("This week's cleaning is closed. Check /status for the final result.")
@@ -402,8 +460,14 @@ async def photo_message_handler(update: Update, context: ContextTypes.DEFAULT_TY
         if not is_group:
             await update.message.reply_text("The Friday 8:00 PM deadline has passed. This week's cleaning submission is closed.")
         return
+
+    is_resubmit = False
     if week_record.get("photo_status") == "submitted":
-        if not is_group:
+        if user.id == week_record.get("photo_submitted_by"):
+            is_resubmit = await db.resubmit_pending_photo(
+                week_info.week_start, photo_file_id, user.id, dorm_id=dorm_id
+            )
+        if not is_resubmit:
             submitter_name = members_by_id.get(
                 week_record.get("photo_submitted_by"),
                 "Your cleaning partner"
@@ -412,29 +476,26 @@ async def photo_message_handler(update: Update, context: ContextTypes.DEFAULT_TY
                 f"{submitter_name} already submitted the shared cleaning photo. "
                 "It is waiting for approver review; no second photo is needed."
             )
-        return
-
-    # Get the highest resolution photo
-    photo_file_id = update.message.photo[-1].file_id
-
-    # Record photo in database
-    if not await db.submit_photo(week_info.week_start, photo_file_id, user.id, dorm_id=dorm_id):
-        if not is_group:
-            await update.message.reply_text(
-                "The photo could not be accepted because this week is closed or a shared photo is already awaiting review. "
-                "One approved photo is enough for all assigned cleaners."
-            )
-        return
+            return
+    else:
+        # Record photo in database
+        if not await db.submit_photo(week_info.week_start, photo_file_id, user.id, dorm_id=dorm_id):
+            if not is_group:
+                await update.message.reply_text(
+                    "The photo could not be accepted because this week is closed or a shared photo is already awaiting review. "
+                    "One approved photo is enough for all assigned cleaners."
+                )
+            return
 
     saved_week = await db.get_week(week_info.week_start, dorm_id=dorm_id)
+    active_week = saved_week or week_record
     submitter_name = members_by_id.get(user.id, user.first_name)
     c_disp = week_info.cleaner_display
 
-    approver_id = week_record.get("approver_id")
-    approver_name = members_by_id.get(approver_id, "Approver")
+    approver_id = active_week.get("approver_id") or dorm.get("admin_id")
+    approver_name = members_by_id.get(approver_id, f"ID {approver_id}" if approver_id else "Approver")
     cleaned_at = config.format_local_datetime(
-        (saved_week.get("done_reported_at") or saved_week.get("photo_submitted_at"))
-        if saved_week else None
+        active_week.get("done_reported_at") or active_week.get("photo_submitted_at")
     )
 
     approver_keyboard = InlineKeyboardMarkup([
@@ -453,12 +514,13 @@ async def photo_message_handler(update: Update, context: ContextTypes.DEFAULT_TY
             "One approved photo completes duty for the assigned cleaners. Please approve or reject:"
         )
         try:
-            await context.bot.send_photo(
-                chat_id=approver_id,
-                photo=photo_file_id,
+            await _send_review_media_to_approver(
+                context.bot,
+                approver_id=approver_id,
+                file_id=photo_file_id,
+                is_document=is_document,
                 caption=approver_caption,
                 reply_markup=approver_keyboard,
-                parse_mode=ParseMode.MARKDOWN
             )
             approver_dm_sent = True
         except TelegramError as te:
@@ -652,4 +714,4 @@ def register_cleaning_handlers(application: Application) -> None:
     application.add_handler(CommandHandler("submit", done_command))
     application.add_handler(CommandHandler("clean", done_command))
     application.add_handler(CallbackQueryHandler(cleaned_button_callback, pattern=r"^cleaned_"))
-    application.add_handler(MessageHandler(filters.PHOTO, photo_message_handler))
+    application.add_handler(MessageHandler(filters.PHOTO | filters.Document.IMAGE, photo_message_handler))

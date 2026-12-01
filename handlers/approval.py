@@ -195,13 +195,26 @@ async def publish_approved_cleaning(
     try:
         photo_file_id = week_record.get("photo_file_id")
         if photo_file_id:
-            await context.bot.send_photo(
-                chat_id=dorm_id,
-                message_thread_id=topic_id,
-                photo=photo_file_id,
-                caption=group_message,
-                parse_mode=ParseMode.MARKDOWN
-            )
+            try:
+                await context.bot.send_photo(
+                    chat_id=dorm_id,
+                    message_thread_id=topic_id,
+                    photo=photo_file_id,
+                    caption=group_message,
+                    parse_mode=ParseMode.MARKDOWN
+                )
+            except BadRequest as br:
+                err_l = str(br).lower()
+                if "document" in err_l or "wrong type" in err_l:
+                    await context.bot.send_document(
+                        chat_id=dorm_id,
+                        message_thread_id=topic_id,
+                        document=photo_file_id,
+                        caption=group_message,
+                        parse_mode=ParseMode.MARKDOWN
+                    )
+                else:
+                    raise
         elif approved_meme:
             with open(approved_meme, "rb") as photo:
                 await context.bot.send_photo(

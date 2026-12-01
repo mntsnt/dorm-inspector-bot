@@ -3182,5 +3182,118 @@ class TestDormInspectorBot(unittest.IsolatedAsyncioTestCase):
         self.assertIn("SERIAL PRIMARY KEY", pg_ddl)
         self.assertIn("TIMESTAMPTZ", pg_ddl)
 
+    async def test_active_week_auto_assigns_approver_and_document_or_resend_reaches_approver(self):
+        """Active /status initializes approver, and document images or submitter resends reach the approver DM."""
+        from handlers import admin, commands
+        from handlers.cleaning import photo_message_handler
+
+        await db.init_db()
+        dorm_id = -1005555994
+        await db.create_or_update_dorm(
+            dorm_id=dorm_id,
+            admin_id=401,
+            dorm_name="Auto Approver Dorm",
+            start_date="2026-11-23"
+        )
+        for uid, name in ((401, "AdminOne"), (402, "CleanerOne"), (403, "CleanerTwo"), (404, "Yonatan"), (405, "OtherRoomie")):
+            await db.add_dorm_member(dorm_id, uid, name, is_admin=1 if uid == 401 else 0)
+        await db.set_dorm_pairs(dorm_id, [(402, 403), (404, 405)])
+
+        # 1. Status auto-initializes active week approver (never shows "Not yet assigned")
+        with (
+            patch("config.get_current_date", return_value=date(2026, 11, 24)),
+            patch("config.get_current_time", return_value=datetime(2026, 11, 24, 12, 0, tzinfo=config.TIMEZONE)),
+        ):
+            status_text, _ = await commands.get_status_content(user_id=402, dorm_id=dorm_id)
+            self.assertNotIn("Not yet assigned", status_text)
+
+            # 2. Admin reassigns approver to Yonatan via /setapprover
+            sa_update = MagicMock()
+            sa_update.effective_user.id = 401
+            sa_update.effective_chat.id = dorm_id
+            sa_update.effective_chat.type = "group"
+            sa_update.effective_message.reply_text = AsyncMock()
+            sa_ctx = MagicMock()
+            sa_ctx.args = ["Yonatan"]
+            await admin.set_approver_command(sa_update, sa_ctx)
+            self.assertIn("Yonatan", sa_update.effective_message.reply_text.call_args[0][0])
+
+            # 3. Cleaner sends image as Document (uncompressed file) -> delivered to Yonatan via send_document
+            doc_update = MagicMock()
+            doc_update.effective_user.id = 402
+            doc_update.effective_user.first_name = "CleanerOne"
+            doc_update.effective_chat.type = "private"
+            doc_update.effective_chat.id = 402
+            doc_update.message.photo = []
+            doc_update.message.document = MagicMock(file_id="doc_proof_01", mime_type="image/jpeg")
+            doc_update.message.caption = None
+            doc_update.message.reply_text = AsyncMock()
+
+            bot_ctx = MagicMock()
+            bot_ctx.bot.send_photo = AsyncMock()
+            bot_ctx.bot.send_document = AsyncMock()
+            bot_ctx.bot.send_message = AsyncMock()
+            bot_ctx.bot.get_me = AsyncMock(return_value=MagicMock(username="DormTestBot"))
+            await photo_message_handler(doc_update, bot_ctx)
+
+            bot_ctx.bot.send_document.assert_awaited_once()
+            self.assertEqual(bot_ctx.bot.send_document.call_args.kwargs.get("chat_id"), 404)
+
+            # 4. Same cleaner resends updated compressed photo while pending -> reaches Yonatan via send_photo
+            resend_update = MagicMock()
+            resend_update.effective_user.id = 402
+            resend_update.effective_user.first_name = "CleanerOne"
+            resend_update.effective_chat.type = "private"
+            resend_update.effective_chat.id = 402
+            resend_update.message.photo = [MagicMock(file_id="photo_proof_02")]
+            resend_update.message.document = None
+            resend_update.message.caption = None
+            resend_update.message.reply_text = AsyncMock()
+            await photo_message_handler(resend_update, bot_ctx)
+
+            bot_ctx.bot.send_photo.assert_awaited_once()
+            self.assertEqual(bot_ctx.bot.send_photo.call_args.kwargs.get("chat_id"), 404)
+            updated_week = await db.get_week("2026-11-23", dorm_id=dorm_id)
+            self.assertEqual(updated_week["photo_file_id"], "photo_proof_02")
+
+            # 5. Reassigning approver while photo is pending immediately forwards proof to new approver
+            bot_ctx.args = ["OtherRoomie"]
+            await admin.set_approver_command(sa_update, bot_ctx)
+            self.assertEqual(bot_ctx.bot.send_photo.call_args.kwargs.get("chat_id"), 405)
+
+    async def test_multi_dorm_user_dm_prioritizes_active_cleaner_dorm(self):
+        """A user belonging to two dorms resolves to the dorm where they are currently on cleaning duty."""
+        from handlers import commands, cleaning
+
+        await db.init_db()
+        dorm_idle = -1005555995
+        dorm_duty = -1005555996
+        uid = 777001
+
+        await db.create_or_update_dorm(dorm_id=dorm_idle, admin_id=777002, dorm_name="Idle Dorm", start_date="2026-12-07")
+        for m_id, m_name in ((uid, "UserX"), (777002, "IdleOther")):
+            await db.add_dorm_member(dorm_idle, m_id, m_name)
+        await db.set_dorm_pairs(dorm_idle, [(uid, 777002)])
+
+        await db.create_or_update_dorm(dorm_id=dorm_duty, admin_id=777003, dorm_name="Active Duty Dorm", start_date="2026-11-23")
+        for m_id, m_name in ((777003, "DutyPartner"), (777004, "DutyApprover")):
+            await db.add_dorm_member(dorm_duty, m_id, m_name)
+        with db._get_connection() as conn:
+            conn.execute("INSERT INTO dorm_members (dorm_id, user_id, name, chat_id) VALUES (?, ?, ?, ?);", (dorm_duty, uid, "UserX", uid))
+            conn.commit()
+        await db.set_dorm_pairs(dorm_duty, [(uid, 777003), (777004, 777004)])
+
+        with (
+            patch("config.get_current_date", return_value=date(2026, 11, 24)),
+            patch("config.get_current_time", return_value=datetime(2026, 11, 24, 12, 0, tzinfo=config.TIMEZONE)),
+        ):
+            resolved_cmd = await commands._resolve_user_dorm(uid)
+            self.assertIsNotNone(resolved_cmd)
+            self.assertEqual(resolved_cmd["dorm_id"], dorm_duty)
+
+            resolved_clean = await cleaning._resolve_user_active_dorm(uid)
+            self.assertIsNotNone(resolved_clean)
+            self.assertEqual(resolved_clean[0]["dorm_id"], dorm_duty)
+
 if __name__ == "__main__":
     unittest.main()

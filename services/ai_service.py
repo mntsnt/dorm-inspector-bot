@@ -171,7 +171,7 @@ async def build_dorm_context(dorm_id: int, user_id: Optional[int] = None) -> str
         week_str = f"Week {week_info.week_number} ({week_info.monday_date.strftime('%b %d')} – {week_info.friday_date.strftime('%b %d')})"
         c1 = week_info.cleaner1_name
         c2 = week_info.cleaner2_name
-        record = await db.get_week(week_info.week_start, dorm_id=dorm_id)
+        record = await db.ensure_active_week(dorm, pairs, members, week_info)
         approver = "Not yet assigned"
         status = "In progress (deadline Friday 8:00 PM)"
         if record:
