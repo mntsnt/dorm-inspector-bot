@@ -795,6 +795,12 @@ async def start_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -> N
                     )
                     return
 
+                await db.sync_telegram_profile(
+                    user_id=user.id,
+                    fallback_name=member_name,
+                    chat_id=chat.id,
+                    username=user.username
+                )
                 logger.info("User %s (%s) joined dorm %s via deep-link", member_name, user.id, dorm["dorm_id"])
 
                 if not existing_member:
@@ -1012,6 +1018,11 @@ async def start_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -> N
             context.user_data.pop("awaiting_name", None)
     else:
         # In a group chat
+        await db.sync_telegram_profile(
+            user_id=user.id,
+            fallback_name=user.first_name or "",
+            username=user.username
+        )
         await update.effective_message.reply_text(
             f"Hi **{member_name}**! To check your duty or fines privately, message me in DM.",
             parse_mode=ParseMode.MARKDOWN

@@ -33,7 +33,7 @@ Any student can add the bot to their dorm's Telegram group or topic, run `/setup
 3. If your group has Topics (Forum enabled), open the designated cleaning topic (e.g., `#Dorm-Cleaning`).
 
 ### 2. Start Setup in the Group
-Send `/setup` in the dorm group or cleaning topic. The first person becomes the dorm admin and is added to the roster. The bot replies with the setup card and a private join link:
+Send `/setup` in the dorm group or cleaning topic. The person who starts setup becomes the dorm admin. The bot first asks them to enter the dorm name in the group, then adds them to the roster and replies with the setup card and a private join link:
 ```
 🧹 Dorm Inspector Setup
 
@@ -131,11 +131,20 @@ Once everyone is connected, the admin taps **"🚀 Launch when roster is ready"*
 | Variable | Required | Description |
 | :--- | :--- | :--- |
 | `BOT_TOKEN` | **Yes** | Telegram Bot API token from `@BotFather`. |
+| `DATABASE_URL` | Production | PostgreSQL DSN for the bot and its built-in dashboard. Set the same reachable database URL in the hosting service that runs `bot.py`. |
+| `START_DATE` | Optional | Override schedule start date in `YYYY-MM-DD` format; otherwise the bot selects the current/upcoming Monday. |
+| `PORT` | Optional | HTTP health-check/dashboard server port (default `8000`; hosting platforms usually set this). |
 | `GROUP_ID` | Optional | Default single-dorm group ID for backward compatibility. |
+| `TOPIC_ID` | Optional | Default forum topic ID for the configured group. |
 | `ADMIN_ID` | Optional | Default single-dorm admin ID. |
-| `PORT` | Optional | Port for the built-in HTTP health check server (default `3000`). |
-| `START_DATE` | Optional | Default fallback start date (`YYYY-MM-DD`, e.g. `2026-11-23`). |
-| `DATABASE_URL` | Production | PostgreSQL DSN, for example `postgresql://user:password@host:5432/database`. |
+| `DASHBOARD_URL` | Optional | Public URL used in links to the dashboard. |
+| `ANNOUNCE_DAY`, `ANNOUNCE_TIME` | Optional | Schedule announcement day and time (defaults: Monday, `08:00`). |
+| `CHECK_DAY`, `CHECK_TIME` | Optional | Weekly inspection deadline (defaults: Friday, `20:00`). |
+| `FINE_TOTAL`, `CLEANERS_PER_WEEK` | Optional | Default fine and weekly cleaner count (defaults: `100` ETB and `2`). |
+| `GEMINI_API_KEY`, `GROQ_API_KEY` | Optional | Enable AI replies; not required for core bot or dashboard operation. |
+| `DB_NAME` | Optional | Local SQLite filename when `DATABASE_URL` is not set; do not use SQLite for production dashboard data. |
+
+`BOT_USERNAME` is detected from Telegram at startup and normally does not need to be set manually. Without `DATABASE_URL`, the app uses local SQLite, so a separately deployed instance can show different or stale data. For production, use the database provider's public/reachable endpoint and TLS settings; do not use an internal Kubernetes hostname from an outside host.
 
 For dashboard photo review and approval, configure the dashboard's domain with BotFather (`/setdomain`) for this bot. Review actions require a valid Telegram Login session and are limited to the assigned approver, dorm admin, or global admin.
 

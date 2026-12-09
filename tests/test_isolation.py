@@ -70,6 +70,109 @@ class TestTenantIsolation(unittest.IsolatedAsyncioTestCase):
         text, kb = await commands.get_fines_content(dorm_id=self.dorm_a_id, user_id=self.dorm_b_member_id)
         self.assertIn("not a member of this dorm", text)
 
+    async def test_group_start_syncs_and_clears_telegram_username(self):
+        """Group /start refreshes usernames without replacing the private chat ID or display name."""
+        await db.upsert_user(
+            self.dorm_b_member_id,
+            "MemberB",
+            chat_id=812345,
+            username="old_handle"
+        )
+        update = MagicMock()
+        update.effective_user.id = self.dorm_b_member_id
+        update.effective_user.first_name = "Telegram First Name"
+        update.effective_user.username = "new_handle"
+        update.effective_chat.id = self.dorm_b_id
+        update.effective_chat.type = "supergroup"
+        update.effective_message.reply_text = AsyncMock()
+        context = MagicMock()
+        context.args = []
+        context.user_data = {}
+
+        await commands.start_command(update, context)
+
+        member = await db.get_dorm_member(self.dorm_b_id, self.dorm_b_member_id)
+        with db._get_connection() as conn:
+            user = conn.execute(
+                "SELECT name, chat_id, username FROM users WHERE user_id = ?",
+                (self.dorm_b_member_id,)
+            ).fetchone()
+        self.assertEqual(member["username"], "new_handle")
+        self.assertEqual(user["name"], "MemberB")
+        self.assertEqual(user["chat_id"], 812345)
+
+        update.effective_user.username = None
+        await commands.start_command(update, context)
+
+        member = await db.get_dorm_member(self.dorm_b_id, self.dorm_b_member_id)
+        with db._get_connection() as conn:
+            user = conn.execute(
+                "SELECT username FROM users WHERE user_id = ?",
+                (self.dorm_b_member_id,)
+            ).fetchone()
+        self.assertIsNone(member["username"])
+        self.assertIsNone(user["username"])
+
+    async def test_setup_prompts_for_dorm_name_and_scopes_reply(self):
+        """Only the setup admin's reply in the original group can set the dorm name."""
+        dorm_id = -100123450001
+        admin_id = 12345001
+        update = MagicMock()
+        update.effective_user.id = admin_id
+        update.effective_user.first_name = "Setup Admin"
+        update.effective_user.username = "setup_admin"
+        update.effective_chat.id = dorm_id
+        update.effective_chat.type = "supergroup"
+        update.effective_chat.title = "Temporary Group Title"
+        update.effective_message.message_thread_id = None
+        update.effective_message.reply_text = AsyncMock()
+        context = MagicMock()
+        context.args = []
+        context.user_data = {}
+        context.bot.get_me = AsyncMock(return_value=MagicMock(username="TestDormBot"))
+        context.bot.send_message = AsyncMock()
+
+        await setup.setup_command(update, context)
+
+        self.assertIn("pending_dorm_name_setup", context.user_data)
+        self.assertEqual((await db.get_dorm(dorm_id))["dorm_name"], setup.PENDING_DORM_NAME)
+        context.user_data = {}
+        await setup.setup_command(update, context)
+        self.assertIn("pending_dorm_name_setup", context.user_data)
+
+        from telegram.ext import ApplicationHandlerStop
+        wrong_user_update = MagicMock()
+        wrong_user_update.effective_user.id = admin_id + 1
+        wrong_user_update.effective_chat.id = dorm_id
+        wrong_user_update.effective_message.text = "Wrong Dorm"
+        wrong_user_update.effective_message.message_thread_id = None
+        wrong_context = MagicMock()
+        wrong_context.user_data = {}
+        await setup.setup_dorm_name_reply_handler(wrong_user_update, wrong_context)
+        self.assertEqual((await db.get_dorm(dorm_id))["dorm_name"], setup.PENDING_DORM_NAME)
+
+        wrong_chat_update = MagicMock()
+        wrong_chat_update.effective_user.id = admin_id
+        wrong_chat_update.effective_chat.id = dorm_id - 1
+        wrong_chat_update.effective_message.text = "Wrong Dorm"
+        wrong_chat_update.effective_message.message_thread_id = None
+        await setup.setup_dorm_name_reply_handler(wrong_chat_update, context)
+        self.assertEqual((await db.get_dorm(dorm_id))["dorm_name"], setup.PENDING_DORM_NAME)
+
+        update.effective_message.text = "X"
+        with self.assertRaises(ApplicationHandlerStop):
+            await setup.setup_dorm_name_reply_handler(update, context)
+        self.assertIn("pending_dorm_name_setup", context.user_data)
+
+        update.effective_message.text = "Maple House"
+        with self.assertRaises(ApplicationHandlerStop):
+            await setup.setup_dorm_name_reply_handler(update, context)
+
+        dorm = await db.get_dorm(dorm_id)
+        member = await db.get_dorm_member(dorm_id, admin_id)
+        self.assertEqual(dorm["dorm_name"], "Maple House")
+        self.assertEqual(member["is_admin"], 1)
+
     async def test_dorm_b_member_cannot_view_dorm_a_history(self):
         """A member of Dorm B cannot view Dorm A's history."""
         text, kb = await commands.get_history_content(dorm_id=self.dorm_a_id, user_id=self.dorm_b_member_id)

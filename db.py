@@ -894,7 +894,14 @@ async def get_dorm_ai_key(dorm_id: int) -> Optional[str]:
 # ---------------------------------------------------------------------------
 # User & Member Management Operations
 # ---------------------------------------------------------------------------
+def _normalize_telegram_username(username: Optional[str]) -> Optional[str]:
+    if not isinstance(username, str):
+        return None
+    clean = username.strip().lstrip("@")
+    return clean or None
+
 def _upsert_user_sync(user_id: int, name: str, chat_id: Optional[int], username: Optional[str]) -> None:
+    username = _normalize_telegram_username(username)
     with _get_connection() as conn:
         conn.execute("""
             INSERT INTO users (user_id, name, chat_id, username, updated_at)
@@ -902,18 +909,49 @@ def _upsert_user_sync(user_id: int, name: str, chat_id: Optional[int], username:
             ON CONFLICT(user_id) DO UPDATE SET
                 name = excluded.name,
                 chat_id = COALESCE(excluded.chat_id, users.chat_id),
-                username = COALESCE(excluded.username, users.username),
+                username = excluded.username,
                 updated_at = CURRENT_TIMESTAMP;
         """, (user_id, name, chat_id, username))
         # Also sync chat_id and username to any dorm_members records for this user
-        if chat_id:
+        if chat_id is not None:
             conn.execute("UPDATE dorm_members SET chat_id = ? WHERE user_id = ?", (chat_id, user_id))
-        if username:
-            conn.execute("UPDATE dorm_members SET username = ? WHERE user_id = ?", (username, user_id))
+        conn.execute("UPDATE dorm_members SET username = ? WHERE user_id = ?", (username, user_id))
         conn.commit()
 
 async def upsert_user(user_id: int, name: str, chat_id: Optional[int] = None, username: Optional[str] = None) -> None:
     await asyncio.to_thread(_upsert_user_sync, user_id, name, chat_id, username)
+
+def _sync_telegram_profile_sync(
+    user_id: int,
+    fallback_name: str,
+    chat_id: Optional[int],
+    username: Optional[str]
+) -> None:
+    name = fallback_name.strip() if isinstance(fallback_name, str) else ""
+    if not name:
+        name = f"User {user_id}"
+    username = _normalize_telegram_username(username)
+    with _get_connection() as conn:
+        conn.execute("""
+            INSERT INTO users (user_id, name, chat_id, username, updated_at)
+            VALUES (?, ?, ?, ?, CURRENT_TIMESTAMP)
+            ON CONFLICT(user_id) DO UPDATE SET
+                chat_id = COALESCE(excluded.chat_id, users.chat_id),
+                username = excluded.username,
+                updated_at = CURRENT_TIMESTAMP;
+        """, (user_id, name, chat_id, username))
+        if chat_id is not None:
+            conn.execute("UPDATE dorm_members SET chat_id = ? WHERE user_id = ?", (chat_id, user_id))
+        conn.execute("UPDATE dorm_members SET username = ? WHERE user_id = ?", (username, user_id))
+        conn.commit()
+
+async def sync_telegram_profile(
+    user_id: int,
+    fallback_name: str,
+    chat_id: Optional[int] = None,
+    username: Optional[str] = None
+) -> None:
+    await asyncio.to_thread(_sync_telegram_profile_sync, user_id, fallback_name, chat_id, username)
 
 def _update_member_name_sync(user_id: int, new_name: str, dorm_id: Optional[int] = None) -> None:
     with _get_connection() as conn:

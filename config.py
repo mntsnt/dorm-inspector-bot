@@ -201,11 +201,10 @@ BOT_TOKEN = (
 ).strip().strip('"').strip("'")
 BOT_USERNAME = os.getenv("BOT_USERNAME", "").strip().lstrip("@")
 
-# Default settings are intentionally unset; configure them per deployment.
+# Optional IDs for the legacy/default dorm. New dorms use their Telegram group IDs.
 DEFAULT_GROUP_ID = 0
 DEFAULT_TOPIC_ID = 0
 DEFAULT_ADMIN_ID = 0
-DEFAULT_START_DATE = ""
 DEFAULT_FINE_TOTAL = 100
 
 raw_group_id = os.getenv("GROUP_ID", "").strip().strip('"').strip("'")
@@ -221,24 +220,35 @@ try:
 except (ValueError, TypeError):
     logger.warning("GROUP_ID is not a valid integer ('%s'). Defaulting to %s.", raw_group_id, DEFAULT_GROUP_ID)
     GROUP_ID = DEFAULT_GROUP_ID
+DEFAULT_GROUP_ID = GROUP_ID
 
 try:
     TOPIC_ID = int(raw_topic_id) if raw_topic_id else DEFAULT_TOPIC_ID
 except (ValueError, TypeError):
     TOPIC_ID = DEFAULT_TOPIC_ID
+DEFAULT_TOPIC_ID = TOPIC_ID
 
 try:
     ADMIN_ID = int(raw_admin_id) if raw_admin_id else DEFAULT_ADMIN_ID
 except (ValueError, TypeError):
     logger.warning("ADMIN_ID is not a valid integer ('%s'). Defaulting to %s.", raw_admin_id, DEFAULT_ADMIN_ID)
     ADMIN_ID = DEFAULT_ADMIN_ID
+DEFAULT_ADMIN_ID = ADMIN_ID
 
 def get_monday_of_week(d: datetime.date) -> datetime.date:
     """Return the Monday of the week containing date d."""
     return d - datetime.timedelta(days=d.weekday())
 
+def get_next_or_current_monday(d: Optional[datetime.date] = None) -> datetime.date:
+    """Return the upcoming Monday, or today when today is Monday."""
+    if d is None:
+        d = get_current_date()
+    return d + datetime.timedelta(days=(7 - d.weekday()) % 7)
+
+DEFAULT_START_DATE = get_next_or_current_monday().isoformat()
+
 if not raw_start_date:
-    START_DATE_STR = DEFAULT_START_DATE  # Monday, November 23 (Announcement Mon Nov 23, Cleaners on Fri Nov 27)
+    START_DATE_STR = DEFAULT_START_DATE
 else:
     START_DATE_STR = raw_start_date
 

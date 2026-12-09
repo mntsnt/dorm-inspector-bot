@@ -4,8 +4,9 @@ Enables any student to add the bot to their dorm group, run /setup,
 invite roommates with a one-tap deep-link, auto-generate pairs, and launch their cleaning rotation.
 """
 
-from datetime import date, timedelta
+from datetime import date
 import logging
+import re
 from typing import Optional
 
 from telegram import InlineKeyboardButton, InlineKeyboardMarkup, Update
@@ -13,6 +14,7 @@ from telegram.constants import ParseMode
 from telegram.error import BadRequest, TelegramError
 from telegram.ext import (
     Application,
+    ApplicationHandlerStop,
     CallbackQueryHandler,
     ChatMemberHandler,
     CommandHandler,
@@ -25,15 +27,13 @@ import config
 import db
 
 logger = logging.getLogger(__name__)
+PENDING_DORM_NAME_KEY = "pending_dorm_name_setup"
+NEW_DORM_READY_KEY = "new_dorm_name_ready"
+PENDING_DORM_NAME = "__DORM_NAME_PENDING__"
 
 def _get_next_or_current_monday(d: Optional[date] = None) -> date:
     """Return the upcoming Monday (or today if today is Monday)."""
-    if d is None:
-        d = config.get_current_date()
-    weekday = d.weekday()
-    if weekday == 0:
-        return d
-    return d + timedelta(days=(7 - weekday))
+    return config.get_next_or_current_monday(d)
 
 # ---------------------------------------------------------------------------
 # Bot Added to Group Greeting Handler
@@ -174,17 +174,45 @@ async def setup_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -> N
         admin_id = existing_dorm["admin_id"]
         dorm_name = existing_dorm["dorm_name"]
         topic_id = existing_dorm.get("topic_id")
+        user_data = getattr(context, "user_data", None)
+        if dorm_name == PENDING_DORM_NAME and isinstance(user_data, dict):
+            user_data[PENDING_DORM_NAME_KEY] = {
+                "dorm_id": dorm_id,
+                "admin_id": admin_id,
+                "topic_id": topic_id,
+            }
+        pending_name = user_data.get(PENDING_DORM_NAME_KEY) if isinstance(user_data, dict) else None
+        if (
+            isinstance(pending_name, dict)
+            and pending_name.get("dorm_id") == dorm_id
+            and pending_name.get("admin_id") == user.id
+        ):
+            await msg.reply_text(
+                "What name should I use for this dorm? Reply here with 2–60 characters."
+            )
+            return
+        if isinstance(user_data, dict) and user_data.pop(NEW_DORM_READY_KEY, None) == dorm_id:
+            is_new_dorm = True
     else:
         admin_id = user.id
         dorm = await db.create_or_update_dorm(
             dorm_id=dorm_id,
             admin_id=admin_id,
-            dorm_name=dorm_name,
+            dorm_name=PENDING_DORM_NAME,
             topic_id=topic_id,
             fine_amount=100,
             start_date=start_monday_str,
             status="setup"
         )
+        context.user_data[PENDING_DORM_NAME_KEY] = {
+            "dorm_id": dorm_id,
+            "admin_id": admin_id,
+            "topic_id": topic_id,
+        }
+        await msg.reply_text(
+            "What name should I use for this dorm? Reply in this group with 2–60 characters."
+        )
+        return
 
     # Automatically register the admin as member #1
     if not await db.get_dorm_member(dorm_id, admin_id):
@@ -267,6 +295,48 @@ async def setup_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -> N
             )
         except Exception:
             pass
+
+async def setup_dorm_name_reply_handler(
+    update: Update,
+    context: ContextTypes.DEFAULT_TYPE
+) -> None:
+    """Save the dorm name supplied by the admin who started setup."""
+    user = update.effective_user
+    chat = update.effective_chat
+    message = update.effective_message
+    user_data = getattr(context, "user_data", None)
+    if not user or not chat or not message or not message.text or not isinstance(user_data, dict):
+        return
+
+    pending = user_data.get(PENDING_DORM_NAME_KEY)
+    if (
+        not isinstance(pending, dict)
+        or pending.get("dorm_id") != chat.id
+        or pending.get("admin_id") != user.id
+        or pending.get("topic_id") != message.message_thread_id
+    ):
+        return
+
+    dorm_name = re.sub(r"[*_`~[\]()#]", "", message.text).strip()
+    if not 2 <= len(dorm_name) <= 60:
+        await message.reply_text("Please send a dorm name between 2 and 60 characters.")
+        raise ApplicationHandlerStop
+
+    dorm = await db.get_dorm(chat.id)
+    if (
+        not dorm
+        or dorm.get("status") != "setup"
+        or dorm.get("admin_id") != user.id
+    ):
+        user_data.pop(PENDING_DORM_NAME_KEY, None)
+        await message.reply_text("This setup is no longer available. Run /setup again to start.")
+        raise ApplicationHandlerStop
+
+    await db.update_dorm_settings(chat.id, dorm_name=dorm_name)
+    user_data.pop(PENDING_DORM_NAME_KEY, None)
+    user_data[NEW_DORM_READY_KEY] = chat.id
+    await setup_command(update, context)
+    raise ApplicationHandlerStop
 
 async def _save_expected_members(dorm_id: int, user_id: int, count: int) -> tuple[bool, str]:
     dorm = await db.get_dorm(dorm_id)
@@ -789,6 +859,13 @@ async def reset_dorm_command(update: Update, context: ContextTypes.DEFAULT_TYPE)
 # ---------------------------------------------------------------------------
 def register_setup_handlers(application: Application) -> None:
     """Register all universal setup and onboarding handlers."""
+    application.add_handler(
+        MessageHandler(
+            filters.TEXT & ~filters.COMMAND & filters.ChatType.GROUPS,
+            setup_dorm_name_reply_handler
+        ),
+        group=-1
+    )
     application.add_handler(CommandHandler("setup", setup_command))
     application.add_handler(CommandHandler("setmembers", set_expected_members_command))
     application.add_handler(CommandHandler("resetdorm", reset_dorm_command))

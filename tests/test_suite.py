@@ -89,69 +89,65 @@ class TestDormInspectorBot(unittest.IsolatedAsyncioTestCase):
             config.load_and_validate_members(temp_file)
 
     def test_rotation_schedule_and_cycling(self):
-        """
-        Verify rotation starting next Monday, November 23, 2026:
-        - Before start (e.g. Thu Nov 19): week_number <= 0 (Duty not started yet)
-        - Week 1 (Nov 23 - Nov 27): Pair 1 (Bilisuma & Nahom) [Announced Mon Nov 23, Cleaners Fri Nov 27]
-        - Week 2 (Nov 30 - Dec 04): Pair 2 (Hassan & Mintesnot)
-        - Week 3 (Dec 07 - Dec 11): Pair 3 (Dawit & Zeftret)
-        - Week 4 (Dec 14 - Dec 18): Pair 4 (Ahmed & Yonatan)
-        - Week 5 (Dec 21 - Dec 25): Pair 1 (Bilisuma & Nahom) - cycles back!
-        """
-        start = config.START_DATE_OBJ
-        self.assertEqual(start, date(2026, 11, 23))
-        self.assertEqual(start.weekday(), 0, "2026-11-23 is a Monday")
-        self.assertEqual(config.START_BASE_MONDAY, date(2026, 11, 23))
+        """Verify the rotation uses Monday weeks and cycles independently of a fixed date."""
+        start = config.START_BASE_MONDAY
+        self.assertEqual(start.weekday(), 0)
 
-        # Before start date: Thursday Nov 19 - cleaner pair is Pair 1 (Bilisuma & Nahom)
-        w_before = config.get_week_info(date(2026, 11, 19))
-        self.assertLessEqual(w_before.week_number, 0, "Nov 19 is before duty starts")
+        w_before = config.get_week_info(start - timedelta(days=4))
+        self.assertLessEqual(w_before.week_number, 0)
         self.assertEqual(w_before.cleaner1.name, "Bilisuma")
         self.assertEqual(w_before.cleaner2.name, "Nahom")
 
-        # Week 1 (Monday Nov 23) - Announced Monday Nov 23 with Pair 1, cleaning Friday Nov 27
-        w1 = config.get_week_info(date(2026, 11, 23))
+        w1 = config.get_week_info(start)
         self.assertEqual(w1.week_number, 1)
         self.assertEqual(w1.cleaner1.name, "Bilisuma")
         self.assertEqual(w1.cleaner2.name, "Nahom")
-        self.assertEqual(w1.week_start, "2026-11-23")
-        self.assertEqual(w1.friday_date, date(2026, 11, 27))
+        self.assertEqual(w1.week_start, start.isoformat())
+        self.assertEqual(w1.friday_date, start + timedelta(days=4))
 
-        # Mid-week of week 1 (Wednesday Nov 25)
-        w1_wed = config.get_week_info(date(2026, 11, 25))
+        w1_wed = config.get_week_info(start + timedelta(days=2))
         self.assertEqual(w1_wed.week_number, 1)
         self.assertEqual(w1_wed.cleaner1.name, "Bilisuma")
 
-        # Friday of week 1 (Friday Nov 27) - cleaning day
-        w1_fri = config.get_week_info(date(2026, 11, 27))
+        w1_fri = config.get_week_info(start + timedelta(days=4))
         self.assertEqual(w1_fri.week_number, 1)
-        self.assertEqual(w1_fri.friday_date, date(2026, 11, 27))
+        self.assertEqual(w1_fri.friday_date, start + timedelta(days=4))
 
-        # Week 2 (Monday Nov 30) - Hassan & Mintesnot
-        w2 = config.get_week_info(date(2026, 11, 30))
+        w2 = config.get_week_info(start + timedelta(weeks=1))
         self.assertEqual(w2.week_number, 2)
         self.assertEqual(w2.cleaner1.name, "Hassan")
         self.assertEqual(w2.cleaner2.name, "Mintesnot")
-        self.assertEqual(w2.week_start, "2026-11-30")
-        self.assertEqual(w2.friday_date, date(2026, 12, 4))
+        self.assertEqual(w2.week_start, (start + timedelta(weeks=1)).isoformat())
+        self.assertEqual(w2.friday_date, start + timedelta(weeks=1, days=4))
 
-        # Week 3 (Monday Dec 7) - Dawit & Zeftret
-        w3 = config.get_week_info(date(2026, 12, 7))
+        w3 = config.get_week_info(start + timedelta(weeks=2))
         self.assertEqual(w3.week_number, 3)
         self.assertEqual(w3.cleaner1.name, "Dawit")
         self.assertEqual(w3.cleaner2.name, "Zeftret")
 
-        # Week 4 (Monday Dec 14) - Last pair in cycle: Ahmed & Yonatan
-        w4 = config.get_week_info(date(2026, 12, 14))
+        w4 = config.get_week_info(start + timedelta(weeks=3))
         self.assertEqual(w4.week_number, 4)
         self.assertEqual(w4.cleaner1.name, "Ahmed")
         self.assertEqual(w4.cleaner2.name, "Yonatan")
 
-        # Week 5 (Monday Dec 21 - cycle back to pair 1)
-        w5 = config.get_week_info(date(2026, 12, 21))
+        w5 = config.get_week_info(start + timedelta(weeks=4))
         self.assertEqual(w5.week_number, 5)
         self.assertEqual(w5.cleaner1.name, "Bilisuma")
         self.assertEqual(w5.cleaner2.name, "Nahom")
+
+    def test_next_or_current_monday_calculation(self):
+        self.assertEqual(
+            config.get_next_or_current_monday(date(2026, 12, 7)),
+            date(2026, 12, 7)
+        )
+        self.assertEqual(
+            config.get_next_or_current_monday(date(2026, 12, 9)),
+            date(2026, 12, 14)
+        )
+        self.assertEqual(
+            config.get_next_or_current_monday(date(2026, 12, 13)),
+            date(2026, 12, 14)
+        )
 
     async def test_db_week_creation_and_approver_selection(self):
         """Test week initialization in DB and approver selection."""
@@ -2781,6 +2777,10 @@ class TestDormInspectorBot(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(
             (await db.get_dorm_member(test_dorm_id, test_member_id))["name"],
             "UserFirst"
+        )
+        self.assertEqual(
+            (await db.get_dorm_member(test_dorm_id, test_member_id))["username"],
+            "user_uname"
         )
 
         # Verify bot asked for their name upon joining
