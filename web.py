@@ -536,7 +536,6 @@ async def get_dorm_by_code_endpoint(dorm_code: str, request: Request) -> Dict[st
 @app.get("/api/dorms/code/{dorm_code}/events")
 async def stream_dorm_events(dorm_code: str, request: Request) -> StreamingResponse:
     """Server-Sent Events stream pushing immediate updates when a dorm's status changes."""
-    user_id = _require_dashboard_user(request)
     raw = (dorm_code or "").replace("`", "").replace("'", "").replace('"', '').replace("#", "").strip()
     clean_code = raw.upper()
     if not clean_code:
@@ -1341,7 +1340,12 @@ DASHBOARD_HTML = """<!DOCTYPE html>
         if (success) {
           closePortalModal();
         } else {
-          if (err) {
+          if (pendingDormCode) {
+            if (err) err.classList.add('hidden');
+            const status = document.getElementById('web-review-status');
+            if (status) status.innerText = 'Sign in with Telegram to access this dorm.';
+            await ensureTelegramLoginWidget();
+          } else if (err) {
             err.innerText = `Dorm code '${code}' was not found. Please verify with /code in Telegram.`;
             err.classList.remove('hidden');
           }
@@ -1390,6 +1394,7 @@ DASHBOARD_HTML = """<!DOCTYPE html>
     let dormEventSource = null;
     let subscribedDormCode = null;
     let isFetchingDashboard = false;
+    let pendingDormCode = null;
 
     function subscribeDormEvents(dormCode) {
       const cleanCode = (dormCode || '').trim().toUpperCase();
@@ -1442,10 +1447,13 @@ DASHBOARD_HTML = """<!DOCTYPE html>
         clearCodeError();
         const res = await fetch(`/api/dorms/code/${encodeURIComponent(cleanCode)}`, { cache: 'no-store' });
         if (!res.ok) {
+          if (res.status === 401) pendingDormCode = cleanCode;
+          else pendingDormCode = null;
           return false;
         }
 
         const data = await res.json();
+        pendingDormCode = null;
         currentDormData = data;
         activeDormId = data.dorm_id;
         localStorage.setItem('saved_dorm_code', data.dorm_code);
@@ -1706,6 +1714,10 @@ DASHBOARD_HTML = """<!DOCTYPE html>
         if (status) status.innerText = 'Signed in. Checking review permissions...';
         await refreshDashboardAuthStatus();
         if (currentDormData) await refreshWebReviewControls(currentDormData);
+        if (pendingDormCode) {
+          const loaded = await loadDormByCode(pendingDormCode);
+          if (loaded) closePortalModal();
+        }
       } catch (error) {
         if (status) status.innerText = error.message || 'Telegram sign-in failed.';
       }
