@@ -2448,6 +2448,25 @@ async def update_member_id_in_db(old_id: int, new_id: int, dorm_id: Optional[int
 # ---------------------------------------------------------------------------
 # Initial Dorm Seeding (Smooth Migration of Existing Setup)
 # ---------------------------------------------------------------------------
+def _seed_pairs_if_missing(conn: Any, dorm_id: int, pairs: List[Tuple[int, int]]) -> None:
+    cursor = conn.cursor()
+    cursor.execute(
+        "SELECT 1 FROM dorm_pairs WHERE dorm_id = ? LIMIT 1",
+        (dorm_id,)
+    )
+    if cursor.fetchone():
+        return
+
+    for pair_number, (cleaner1_id, cleaner2_id) in enumerate(pairs, start=1):
+        conn.execute("""
+            INSERT INTO dorm_pairs (dorm_id, pair_number, cleaner1_id, cleaner2_id)
+            VALUES (?, ?, ?, ?);
+        """, (dorm_id, pair_number, cleaner1_id, cleaner2_id))
+        conn.execute(
+            "UPDATE dorm_members SET pair_number = ? WHERE dorm_id = ? AND user_id IN (?, ?)",
+            (pair_number, dorm_id, cleaner1_id, cleaner2_id)
+        )
+
 def _seed_default_dorm_sync() -> None:
     """Seed the default dorm from config/members.json into dorms and dorm_members tables."""
     group_id = getattr(config, "GROUP_ID", -1002378440774)
@@ -2521,28 +2540,19 @@ def _seed_default_dorm_sync() -> None:
                 ON CONFLICT(key) DO UPDATE SET value = '1', updated_at = CURRENT_TIMESTAMP;
             """, (f"name_confirmed_{m.user_id}",))
 
-        # Enforce exact saved pairs from members.json / config.PAIRS for default dorm:
-        # Pair 1: Bilisuma & Nahom
-        # Pair 2: Hassan & Mintesnot
-        # Pair 3: Dawit & Zeftret
-        # Pair 4: Ahmed & Yonatan
+        # Seed the configured rotation only for a new dorm; never replace saved pairings.
         cursor = conn.cursor()
         cursor.execute("SELECT user_id, name FROM dorm_members WHERE dorm_id = ?", (group_id,))
         name_to_id = {r["name"].strip().lower(): r["user_id"] for r in cursor.fetchall()}
 
-        pairs = getattr(config, "PAIRS", [])
-        conn.execute("DELETE FROM dorm_pairs WHERE dorm_id = ?", (group_id,))
-        for idx, (p1, p2) in enumerate(pairs, start=1):
-            c1_id = name_to_id.get(p1.name.strip().lower(), p1.user_id)
-            c2_id = name_to_id.get(p2.name.strip().lower(), p2.user_id)
-            conn.execute("""
-                INSERT INTO dorm_pairs (dorm_id, pair_number, cleaner1_id, cleaner2_id)
-                VALUES (?, ?, ?, ?);
-            """, (group_id, idx, c1_id, c2_id))
-            conn.execute(
-                "UPDATE dorm_members SET pair_number = ? WHERE dorm_id = ? AND user_id IN (?, ?)",
-                (idx, group_id, c1_id, c2_id)
+        configured_pairs = [
+            (
+                name_to_id.get(p1.name.strip().lower(), p1.user_id),
+                name_to_id.get(p2.name.strip().lower(), p2.user_id),
             )
+            for p1, p2 in getattr(config, "PAIRS", [])
+        ]
+        _seed_pairs_if_missing(conn, group_id, configured_pairs)
 
         # Weekly records are created dynamically; do not seed tenant-specific identities or results.
 
@@ -2604,17 +2614,11 @@ def _seed_default_dorm_for_group_sync(group_id: int) -> Dict[str, Any]:
                     updated_at = CURRENT_TIMESTAMP;
             """, (m.user_id, m.name, m.user_id))
 
-        pairs = getattr(config, "PAIRS", [])
-        conn.execute("DELETE FROM dorm_pairs WHERE dorm_id = ?", (group_id,))
-        for idx, (p1, p2) in enumerate(pairs, start=1):
-            conn.execute("""
-                INSERT INTO dorm_pairs (dorm_id, pair_number, cleaner1_id, cleaner2_id)
-                VALUES (?, ?, ?, ?);
-            """, (group_id, idx, p1.user_id, p2.user_id))
-            conn.execute(
-                "UPDATE dorm_members SET pair_number = ? WHERE dorm_id = ? AND user_id IN (?, ?)",
-                (idx, group_id, p1.user_id, p2.user_id)
-            )
+        configured_pairs = [
+            (p1.user_id, p2.user_id)
+            for p1, p2 in getattr(config, "PAIRS", [])
+        ]
+        _seed_pairs_if_missing(conn, group_id, configured_pairs)
 
         cursor = conn.cursor()
 

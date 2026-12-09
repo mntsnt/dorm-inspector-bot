@@ -2530,6 +2530,36 @@ class TestDormInspectorBot(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(dashboard["current_week"]["cleaner1"], "No cleaner assigned")
         self.assertNotIn("TBD", str(dashboard["current_week"]))
 
+    async def test_default_seeding_preserves_saved_pair_assignments(self):
+        """Default-dorm seeding fills empty rotations without replacing saved pairings."""
+        await db.init_db()
+        default_group = -1005555990
+        secondary_group = -1005555991
+        admin_id = config.MEMBERS[0].user_id
+        configured_pairs = [(first.user_id, second.user_id) for first, second in config.PAIRS]
+        saved_pairs = list(reversed(configured_pairs))
+
+        with patch.object(config, "GROUP_ID", default_group), patch.object(config, "ADMIN_ID", admin_id):
+            await db.seed_default_dorm()
+            await db.set_dorm_pairs(default_group, saved_pairs)
+            await db.seed_default_dorm()
+
+            default_pairs = await db.get_dorm_pairs(default_group)
+            self.assertEqual(
+                [(pair["cleaner1_id"], pair["cleaner2_id"]) for pair in default_pairs],
+                saved_pairs,
+            )
+
+            await db.seed_default_dorm_for_group(secondary_group)
+            await db.set_dorm_pairs(secondary_group, saved_pairs)
+            await db.seed_default_dorm_for_group(secondary_group)
+
+            secondary_pairs = await db.get_dorm_pairs(secondary_group)
+            self.assertEqual(
+                [(pair["cleaner1_id"], pair["cleaner2_id"]) for pair in secondary_pairs],
+                saved_pairs,
+            )
+
     async def test_ai_flexible_response_length_and_username_mentions(self):
         """Verify the Inspector supports flexible length (short vs detailed) and usernames."""
         from services import ai_service
