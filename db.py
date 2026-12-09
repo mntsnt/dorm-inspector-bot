@@ -277,6 +277,14 @@ def _get_connection(db_path: Optional[Path] = None):
 # Cryptographically Secure Dorm Code Utilities
 # ---------------------------------------------------------------------------
 DORM_CODE_CHARSET = "23456789ABCDEFGHJKLMNPQRSTUVWXYZ"
+DORM_CODE_IDENTITY_SQL = (
+    "REPLACE(REPLACE(REPLACE(REPLACE(UPPER(dorm_code), 'DORM-', ''), "
+    "'DORM', ''), '-', ''), ' ', '')"
+)
+
+def _dorm_code_identity(code: Optional[str]) -> str:
+    """Return the identity used by both exact and prefix-insensitive code lookup."""
+    return (code or "").strip().upper().replace("DORM-", "").replace("DORM", "").replace("-", "").replace(" ", "")
 
 def is_weak_dorm_code(code: Optional[str]) -> bool:
     """Check if a dorm code is missing, sequential, or easily guessable."""
@@ -306,7 +314,7 @@ def _generate_unique_dorm_code_sync(cursor, dorm_id: Optional[int] = None) -> st
     """Generate a collision-free, cryptographically unguessable dorm code."""
     while True:
         code = generate_secure_dorm_code("DORM")
-        cursor.execute("SELECT 1 FROM dorms WHERE UPPER(dorm_code) = UPPER(?)", (code,))
+        cursor.execute(f"SELECT 1 FROM dorms WHERE {DORM_CODE_IDENTITY_SQL} = ?", (_dorm_code_identity(code),))
         if not cursor.fetchone():
             return code
 
@@ -466,15 +474,24 @@ def _init_db_sync(db_path: Optional[Path] = None) -> None:
 
         cursor.execute("CREATE INDEX IF NOT EXISTS idx_dorms_dorm_code ON dorms(dorm_code);")
 
-        # Assign unique cryptographically secure dorm codes to any dorms missing one or having weak codes
+        # Assign unique cryptographically secure codes, including to legacy duplicates.
         cursor.execute("SELECT dorm_id, dorm_code FROM dorms;")
         existing_dorms = cursor.fetchall()
+        seen_code_identities = set()
         for r in existing_dorms:
             d_id = r["dorm_id"]
             cur_code = r["dorm_code"]
-            if is_weak_dorm_code(cur_code):
+            code_identity = _dorm_code_identity(cur_code)
+            if is_weak_dorm_code(cur_code) or code_identity in seen_code_identities:
                 new_code = _generate_unique_dorm_code_sync(cursor, d_id)
                 cursor.execute("UPDATE dorms SET dorm_code = ? WHERE dorm_id = ?", (new_code, d_id))
+                code_identity = _dorm_code_identity(new_code)
+            seen_code_identities.add(code_identity)
+
+        cursor.execute(
+            "CREATE UNIQUE INDEX IF NOT EXISTS idx_dorms_unique_code_identity "
+            f"ON dorms({DORM_CODE_IDENTITY_SQL});"
+        )
 
         # 6. Fines Ledger Table (Multi-tenant fines ledger)
         cursor.execute("""
@@ -570,6 +587,14 @@ def _create_or_update_dorm_sync(
 
     with _get_connection() as conn:
         cursor = conn.cursor()
+        if dorm_code:
+            cursor.execute(
+                f"SELECT dorm_id FROM dorms WHERE {DORM_CODE_IDENTITY_SQL} = ? AND dorm_id != ?",
+                (_dorm_code_identity(dorm_code), dorm_id)
+            )
+            conflicting_dorm = cursor.fetchone()
+            if conflicting_dorm:
+                raise ValueError(f"Dorm code '{dorm_code}' is already assigned to another dorm.")
         cursor.execute("SELECT dorm_code FROM dorms WHERE dorm_id = ?", (dorm_id,))
         existing = cursor.fetchone()
         if not dorm_code:
@@ -678,7 +703,10 @@ def _set_dorm_code_sync(dorm_id: int, new_code: str) -> Tuple[bool, str]:
         return False, "Dorm code can only contain letters, numbers, hyphens, and underscores."
     with _get_connection() as conn:
         cursor = conn.cursor()
-        cursor.execute("SELECT dorm_id FROM dorms WHERE UPPER(dorm_code) = ? AND dorm_id != ?", (clean, dorm_id))
+        cursor.execute(
+            f"SELECT dorm_id FROM dorms WHERE {DORM_CODE_IDENTITY_SQL} = ? AND dorm_id != ?",
+            (_dorm_code_identity(clean), dorm_id)
+        )
         if cursor.fetchone():
             return False, f"Dorm code '{clean}' is already taken by another dorm."
         cursor.execute("UPDATE dorms SET dorm_code = ?, updated_at = CURRENT_TIMESTAMP WHERE dorm_id = ?", (clean, dorm_id))
@@ -2231,7 +2259,9 @@ def _add_tsidat_tokens_sync(dorm_id: int, user_id: int, amount: int) -> int:
               AND (dorm_id = ? OR (dorm_id = 0 AND ? = ?));
         """, (user_id, target_id, target_id, default_gid))
         row = cursor.fetchone()
-        return row["tsidat_balance"] if row and row["tsidat_balance"] is not None else amount
+        if not row:
+            raise ValueError(f"Cannot award Tsidat tokens: member {user_id} is missing from dorm {target_id}.")
+        return row["tsidat_balance"] if row["tsidat_balance"] is not None else 0
 
 async def add_tsidat_tokens(dorm_id: int, user_id: int, amount: int) -> int:
     resolved_id = _resolve_dorm_id(dorm_id)

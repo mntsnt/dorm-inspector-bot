@@ -110,6 +110,53 @@ class TestWebStatusDashboard(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(res_explicit.status_code, 200)
         self.assertEqual(res_explicit.json()["dorm_id"], config.DEFAULT_GROUP_ID)
 
+    async def test_unique_dorm_codes_keep_live_token_data_isolated(self):
+        dorm_a_id = -1008888777555
+        dorm_b_id = -1008888777666
+        dorm_a = await db.create_or_update_dorm(
+            dorm_id=dorm_a_id,
+            admin_id=887001,
+            dorm_name="Dorm A",
+            start_date="2026-11-23",
+            dorm_code="DORM-A1B2-C3D4"
+        )
+        dorm_b = await db.create_or_update_dorm(
+            dorm_id=dorm_b_id,
+            admin_id=888001,
+            dorm_name="Separate Dorm",
+            start_date="2026-11-23"
+        )
+        self.assertNotEqual(dorm_a["dorm_code"], dorm_b["dorm_code"])
+        await db.add_dorm_member(dorm_a_id, 887001, "Dorm A Member", is_admin=1)
+        await db.add_dorm_member(dorm_b_id, 888001, "Dorm B Member", is_admin=1)
+
+        # A code without the DORM prefix is still an alias and must not be assigned twice.
+        duplicate_ok, _ = await db.set_dorm_code(
+            dorm_b_id,
+            dorm_a["dorm_code"].replace("DORM-", "")
+        )
+        self.assertFalse(duplicate_ok)
+
+        await db.add_tsidat_tokens(dorm_a_id, 887001, 11)
+        await db.add_tsidat_tokens(dorm_b_id, 888001, 7)
+        await db.add_tsidat_tokens(dorm_a_id, 887001, 3)
+
+        response_a = await self.client.get(f"/api/dorms/code/{dorm_a['dorm_code']}")
+        response_b = await self.client.get(f"/api/dorms/code/{dorm_b['dorm_code']}")
+        self.assertEqual(response_a.status_code, 200)
+        self.assertEqual(response_b.status_code, 200)
+
+        board_a = {entry["user_id"]: entry["tsidat_balance"] for entry in response_a.json()["leaderboard"]}
+        board_b = {entry["user_id"]: entry["tsidat_balance"] for entry in response_b.json()["leaderboard"]}
+        self.assertEqual(board_a[887001], 14)
+        self.assertNotIn(888001, board_a)
+        self.assertEqual(board_b, {888001: 7})
+        self.assertEqual(response_b.json()["dorm_id"], dorm_b_id)
+        self.assertEqual([member["name"] for member in response_b.json()["members"]], ["Dorm B Member"])
+
+        with self.assertRaisesRegex(ValueError, "missing from dorm"):
+            await db.add_tsidat_tokens(dorm_b_id, 999999, 5)
+
     async def test_dorm_sub_routes(self):
         """GET /api/dorms/{id_or_code}/schedule, fines, and leaderboard."""
         code_res = await self.client.get(f"/api/dorms/{config.DEFAULT_GROUP_ID}")

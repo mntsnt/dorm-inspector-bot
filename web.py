@@ -209,6 +209,12 @@ async def on_startup() -> None:
 def get_uptime_seconds() -> int:
     return int(time.time() - START_TIME)
 
+def _dorm_dashboard_code(dorm: Dict[str, Any]) -> str:
+    code = dorm.get("dorm_code")
+    if not code:
+        raise HTTPException(status_code=500, detail="Dorm is missing its unique dashboard code.")
+    return str(code)
+
 def format_uptime(seconds: int) -> str:
     days, rem = divmod(seconds, 86400)
     hours, rem = divmod(rem, 3600)
@@ -319,7 +325,7 @@ async def list_active_dorms(request: Request) -> Any:
         results.append({
             "dorm_id": d_id,
             "dorm_name": d["dorm_name"],
-            "dorm_code": d.get("dorm_code") or "DORM-101",
+            "dorm_code": _dorm_dashboard_code(d),
             "admin_id": d["admin_id"],
             "fine_amount": d["fine_amount"],
             "start_date": d.get("start_date") or getattr(config, "START_DATE_STR", "2026-11-23"),
@@ -485,7 +491,7 @@ async def get_dorm_detail(dorm_identifier: str, request: Request = None) -> Dict
     return {
         "dorm_id": dorm_id,
         "dorm_name": dorm["dorm_name"],
-        "dorm_code": dorm.get("dorm_code") or "DORM-101",
+        "dorm_code": _dorm_dashboard_code(dorm),
         "cleaners_per_week": dorm.get("cleaners_per_week", 2),
         "fine_amount": dorm.get("fine_amount", 100),
         "status": dorm.get("status", "active"),
