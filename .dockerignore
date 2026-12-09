@@ -1,10 +1,10 @@
 .git
 .env
 *.db
-!dorm_inspector.db
 *.db-journal
 *.db-wal
 *.db-shm
+members.json
 __pycache__/
 *.pyc
 .pytest_cache/

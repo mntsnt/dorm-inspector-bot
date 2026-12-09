@@ -135,8 +135,11 @@ Once everyone is connected, the admin taps **"🚀 Launch when roster is ready"*
 | `ADMIN_ID` | Optional | Default single-dorm admin ID. |
 | `PORT` | Optional | Port for the built-in HTTP health check server (default `3000`). |
 | `START_DATE` | Optional | Default fallback start date (`YYYY-MM-DD`, e.g. `2026-11-23`). |
+| `DATABASE_URL` | Production | PostgreSQL DSN, for example `postgresql://user:password@host:5432/database`. |
 
 For dashboard photo review and approval, configure the dashboard's domain with BotFather (`/setdomain`) for this bot. Review actions require a valid Telegram Login session and are limited to the assigned approver, dorm admin, or global admin.
+
+For production, set `DATABASE_URL` to a reachable PostgreSQL instance. The application will initialize and use PostgreSQL exclusively when this variable is set; it will stop rather than silently write production data to a local SQLite database if PostgreSQL is unavailable.
 
 ### Docker Deployment
 ```dockerfile

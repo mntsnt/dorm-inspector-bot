@@ -50,7 +50,7 @@ def notify_dorm_change(dorm_id: Optional[int]) -> None:
             logger.debug("Dorm change listener error: %s", exc)
 
 def is_postgres() -> bool:
-    """Return True if PostgreSQL is configured via DATABASE_URL and reachable."""
+    """Return True if PostgreSQL is configured and reachable."""
     global _pg_pool, _pg_checked
     # Always use isolated SQLite when unit tests redirect db.DB_PATH
     if DB_PATH != config.DB_PATH:
@@ -74,10 +74,9 @@ def is_postgres() -> bool:
         return True
     except Exception as e:
         host_disp = db_url.split("@")[-1] if "@" in db_url else "configured host"
-        logger.warning("Database engine: PostgreSQL unreachable at %s (%s). Falling back to SQLite WAL.", host_disp, e)
         _pg_checked = True
         _pg_pool = None
-        return False
+        raise RuntimeError(f"PostgreSQL is unreachable at {host_disp}: {e}") from e
 
 def _sqlite_to_pg_query(query: str, escape_percent: bool = False) -> str:
     """Translate SQLite SQL syntax to PostgreSQL compatible SQL."""
@@ -893,6 +892,18 @@ def _add_dorm_member_sync(
     username: Optional[str] = None,
     is_admin: int = 0
 ) -> Tuple[bool, str]:
+    if not isinstance(name, str) or not name.strip():
+        name = "Dorm Member"
+    else:
+        name = name.strip()
+    if not isinstance(username, str):
+        username = None
+    elif username.strip():
+        username = username.strip().lstrip("@")
+    else:
+        username = None
+    if chat_id is not None and not isinstance(chat_id, int):
+        chat_id = None
     with _get_connection() as conn:
         cursor = conn.cursor()
         # Enforce strict single-dorm membership:
@@ -1092,7 +1103,7 @@ def _get_dorm_member_sync(dorm_id: int, user_id: int) -> Optional[Dict[str, Any]
                     "dorm_id": dorm_id,
                     "user_id": cm.user_id,
                     "name": cm.name,
-                    "is_admin": 1 if cm.user_id in (config.ADMIN_ID, 6163528558) else 0,
+                    "is_admin": 1 if cm.user_id == config.ADMIN_ID else 0,
                     "pair_number": None,
                     "chat_id": cm.user_id,
                     "username": None
@@ -2342,7 +2353,7 @@ async def update_member_id_in_db(old_id: int, new_id: int, dorm_id: Optional[int
 def _seed_default_dorm_sync() -> None:
     """Seed the default dorm from config/members.json into dorms and dorm_members tables."""
     group_id = getattr(config, "GROUP_ID", -1002378440774)
-    admin_id = getattr(config, "ADMIN_ID", 6163528558)
+    admin_id = getattr(config, "ADMIN_ID", 0)
     topic_id = getattr(config, "TOPIC_ID", 2031)
     start_date = getattr(config, "START_DATE_STR", "2026-11-23")
     fine_amount = getattr(config, "FINE_TOTAL", 100)
@@ -2351,15 +2362,7 @@ def _seed_default_dorm_sync() -> None:
         return
 
     with _get_connection() as conn:
-        # Migrate any legacy placeholder ID 111111111 for Bilisuma to 7220854785
-        conn.execute("UPDATE dorm_members SET user_id = 7220854785 WHERE user_id = 111111111;")
-        conn.execute("UPDATE dorm_pairs SET cleaner1_id = 7220854785 WHERE cleaner1_id = 111111111;")
-        conn.execute("UPDATE dorm_pairs SET cleaner2_id = 7220854785 WHERE cleaner2_id = 111111111;")
-        conn.execute("UPDATE weeks SET cleaner1_id = 7220854785 WHERE cleaner1_id = 111111111;")
-        conn.execute("UPDATE weeks SET cleaner2_id = 7220854785 WHERE cleaner2_id = 111111111;")
-        conn.execute("UPDATE weeks SET approver_id = 7220854785 WHERE approver_id = 111111111;")
-        conn.execute("UPDATE users SET user_id = 7220854785 WHERE user_id = 111111111;")
-        conn.execute("UPDATE fines SET user_id = 7220854785 WHERE user_id = 111111111;")
+        # Tenant IDs are never migrated or reassigned automatically.
 
         cursor = conn.cursor()
         cursor.execute("SELECT dorm_code FROM dorms WHERE dorm_id = ?", (group_id,))
@@ -2383,7 +2386,7 @@ def _seed_default_dorm_sync() -> None:
 
         # Seed pre-configured members from config.MEMBERS as already connected (preserve user-customized names)
         for m in getattr(config, "MEMBERS", []):
-            is_adm = 1 if m.user_id in (admin_id, 7220854785, 6163528558) else 0
+            is_adm = 1 if m.user_id == admin_id else 0
             conn.execute("""
                 INSERT INTO dorm_members (dorm_id, user_id, name, chat_id, is_admin)
                 VALUES (?, ?, ?, ?, ?)
@@ -2443,59 +2446,7 @@ def _seed_default_dorm_sync() -> None:
                 (idx, group_id, c1_id, c2_id)
             )
 
-        # Pre-create Week 1 record in weeks table if not present
-        cursor.execute("SELECT * FROM weeks WHERE dorm_id = ? AND week_start = ?", (group_id, "2026-11-23"))
-        row_w1 = cursor.fetchone()
-        is_test_run = any("test" in str(arg).lower() for arg in sys.argv)
-        if not row_w1:
-            status = 'pending' if is_test_run else 'completed'
-            p_status = 'none' if is_test_run else 'approved'
-            ann = 0 if is_test_run else 1
-            rem = 0 if is_test_run else 1
-            rat = None if is_test_run else 5
-            rev = None if is_test_run else 'Sparkling clean! 5-star hotel standard.'
-            conn.execute("""
-                INSERT INTO weeks (
-                    dorm_id, week_start, week_number, cleaner1_id, cleaner2_id,
-                    approver_id, announced, reminder_sent, done_reported, photo_status,
-                    check_sent, final_status, timeout_processed, created_at, rating, review_text
-                )
-                VALUES (?, '2026-11-23', 1, 7220854785, 1758752115, 1359460823, ?, ?, ?, ?, 0, ?, 0, CURRENT_TIMESTAMP, ?, ?);
-            """, (group_id, ann, rem, ann, p_status, status, rat, rev))
-        elif not is_test_run and row_w1["final_status"] == "pending":
-            conn.execute("""
-                UPDATE weeks
-                SET photo_status = 'approved',
-                    final_status = 'completed',
-                    announced = 1,
-                    reminder_sent = 1,
-                    done_reported = 1,
-                    rating = 5,
-                    review_text = 'Sparkling clean! 5-star hotel standard.'
-                WHERE dorm_id = ? AND week_start = '2026-11-23';
-            """, (group_id,))
-
-        if not is_test_run:
-            conn.execute("UPDATE dorm_members SET tsidat_balance = CASE WHEN COALESCE(tsidat_balance, 0) < 25 THEN 25 ELSE tsidat_balance END WHERE dorm_id = ? AND user_id IN (7220854785, 1758752115);", (group_id,))
-            conn.execute("UPDATE dorm_members SET tsidat_balance = CASE WHEN COALESCE(tsidat_balance, 0) < 5 THEN 5 ELSE tsidat_balance END WHERE dorm_id = ? AND user_id = 1359460823;", (group_id,))
-
-            # Ensure Week 2 (2026-11-30: Hassan & Mintesnot, Approver: Yonatan) is preserved on fresh production DBs
-            cursor.execute("SELECT * FROM weeks WHERE dorm_id = ? AND week_start = ?", (group_id, "2026-11-30"))
-            row_w2 = cursor.fetchone()
-            if not row_w2:
-                conn.execute("""
-                    INSERT INTO weeks (
-                        dorm_id, week_start, week_number, cleaner1_id, cleaner2_id,
-                        approver_id, announced, reminder_sent, done_reported, photo_status,
-                        check_sent, final_status, timeout_processed, created_at
-                    )
-                    VALUES (?, '2026-11-30', 2, 1359460823, 6163528558, 5625992953, 1, 0, 0, 'none', 0, 'pending', 0, CURRENT_TIMESTAMP);
-                """, (group_id,))
-            elif not row_w2["approver_id"]:
-                conn.execute(
-                    "UPDATE weeks SET approver_id = 5625992953 WHERE dorm_id = ? AND week_start = '2026-11-30';",
-                    (group_id,)
-                )
+        # Weekly records are created dynamically; do not seed tenant-specific identities or results.
 
         # Update legacy records in weeks and fines to have group_id
         conn.execute("UPDATE weeks SET dorm_id = ? WHERE dorm_id = 0", (group_id,))
@@ -2510,7 +2461,7 @@ async def seed_default_dorm() -> None:
 def _seed_default_dorm_for_group_sync(group_id: int) -> Dict[str, Any]:
     """Seed the saved default dorm members, pairs, and settings to a specific group chat ID."""
     _seed_default_dorm_sync()
-    admin_id = getattr(config, "ADMIN_ID", 6163528558)
+    admin_id = getattr(config, "ADMIN_ID", 0)
     topic_id = getattr(config, "TOPIC_ID", 2031)
     start_date = getattr(config, "START_DATE_STR", "2026-11-23")
     fine_amount = getattr(config, "FINE_TOTAL", 100)
@@ -2536,7 +2487,7 @@ def _seed_default_dorm_for_group_sync(group_id: int) -> Dict[str, Any]:
         """, (group_id, topic_id, admin_id, fine_amount, start_date, default_code))
 
         for m in getattr(config, "MEMBERS", []):
-            is_adm = 1 if m.user_id in (admin_id, 7220854785, 6163528558) else 0
+            is_adm = 1 if m.user_id == admin_id else 0
             conn.execute("""
                 INSERT INTO dorm_members (dorm_id, user_id, name, chat_id, is_admin)
                 VALUES (?, ?, ?, ?, ?)
@@ -2568,16 +2519,6 @@ def _seed_default_dorm_for_group_sync(group_id: int) -> Dict[str, Any]:
             )
 
         cursor = conn.cursor()
-        cursor.execute("SELECT * FROM weeks WHERE dorm_id = ? AND week_start = ?", (group_id, "2026-11-23"))
-        if not cursor.fetchone():
-            conn.execute("""
-                INSERT INTO weeks (
-                    dorm_id, week_start, week_number, cleaner1_id, cleaner2_id,
-                    approver_id, announced, reminder_sent, done_reported, photo_status,
-                    check_sent, final_status, timeout_processed, created_at
-                )
-                VALUES (?, '2026-11-23', 1, 7220854785, 1758752115, 1359460823, 0, 0, 0, 'none', 0, 'pending', 0, CURRENT_TIMESTAMP);
-            """, (group_id,))
 
         conn.execute("""
             INSERT INTO settings (key, value, updated_at)

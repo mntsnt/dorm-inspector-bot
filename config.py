@@ -114,7 +114,8 @@ def load_and_validate_members(filepath: Path = MEMBERS_FILE) -> Tuple[List[Membe
     Refuses to start if validation fails.
     """
     if not filepath.exists():
-        sys.exit(f"CRITICAL ERROR: Members file not found at {filepath}")
+        logger.warning("Members file %s not found; use members.example.json and configure deployment members.", filepath)
+        return [], {}, {}, []
 
     try:
         with open(filepath, "r", encoding="utf-8") as f:
@@ -200,11 +201,11 @@ BOT_TOKEN = (
 ).strip().strip('"').strip("'")
 BOT_USERNAME = os.getenv("BOT_USERNAME", "").strip().lstrip("@")
 
-# Default settings for the saved Main Dorm
-DEFAULT_GROUP_ID = -1002378440774
-DEFAULT_TOPIC_ID = 2031
-DEFAULT_ADMIN_ID = 6163528558
-DEFAULT_START_DATE = "2026-11-23"
+# Default settings are intentionally unset; configure them per deployment.
+DEFAULT_GROUP_ID = 0
+DEFAULT_TOPIC_ID = 0
+DEFAULT_ADMIN_ID = 0
+DEFAULT_START_DATE = ""
 DEFAULT_FINE_TOTAL = 100
 
 raw_group_id = os.getenv("GROUP_ID", "").strip().strip('"').strip("'")

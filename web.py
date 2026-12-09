@@ -110,6 +110,13 @@ def _require_dashboard_user(request: Request) -> int:
         raise HTTPException(status_code=401, detail="Sign in with Telegram to continue.")
     return user_id
 
+async def _require_dorm_member(request: Request, dorm: Dict[str, Any]) -> int:
+    user_id = _require_dashboard_user(request)
+    member = await db.get_dorm_member(dorm["dorm_id"], user_id)
+    if not member and user_id != dorm.get("admin_id") and user_id != getattr(config, "ADMIN_ID", 0):
+        raise HTTPException(status_code=403, detail="Only members of this dorm can access this information.")
+    return user_id
+
 def _is_https_request(request: Request) -> bool:
     forwarded_proto = request.headers.get("x-forwarded-proto", "").split(",", 1)[0].strip().lower()
     return request.url.scheme == "https" or forwarded_proto == "https"
@@ -195,12 +202,9 @@ async def _get_review_context(
 @app.on_event("startup")
 async def on_startup() -> None:
     """Initialize database and seed default dorm if needed on server start."""
-    try:
-        await db.init_db()
-        if getattr(config, "GROUP_ID", 0):
-            await db.seed_default_dorm()
-    except Exception as e:
-        logger.error("Error during web app startup: %s", e)
+    await db.init_db()
+    if getattr(config, "GROUP_ID", 0):
+        await db.seed_default_dorm()
 
 def get_uptime_seconds() -> int:
     return int(time.time() - START_TIME)
@@ -235,8 +239,9 @@ async def health_check() -> Dict[str, Any]:
     }
 
 @app.get("/api/status", response_class=JSONResponse)
-async def get_system_status() -> Dict[str, Any]:
-    """Global system status and aggregated platform metrics."""
+async def get_system_status(request: Request) -> Dict[str, Any]:
+    """Authenticated global system status and aggregated platform metrics."""
+    _require_dashboard_user(request)
     active_dorms = await db.get_all_active_dorms()
     
     total_members = 0
@@ -269,20 +274,17 @@ async def get_system_status() -> Dict[str, Any]:
 
 @app.get("/api/dorms", response_class=JSONResponse)
 async def list_active_dorms(request: Request) -> Any:
-    """Admin-only endpoint returning summary list of active dorm rooms. Protected for privacy."""
-    admin_key = request.headers.get("x-admin-key") or request.query_params.get("admin_key")
-    expected_admin = str(getattr(config, "ADMIN_ID", 6163528558))
-    if not admin_key or admin_key != expected_admin:
-        raise HTTPException(
-            status_code=403,
-            detail="Public dorm listing is disabled for privacy. Use /api/dorms/code/{dorm_code} with your dorm's code."
-        )
+    """Authenticated endpoint returning summary list of active dorm rooms."""
+    user_id = _require_dashboard_user(request)
     dorms = await db.get_all_active_dorms()
     results = []
     current_date = config.get_current_date()
 
     for d in dorms:
         d_id = d["dorm_id"]
+        member = await db.get_dorm_member(d_id, user_id)
+        if not member and user_id != d.get("admin_id") and user_id != getattr(config, "ADMIN_ID", 0):
+            continue
         pairs = await db.get_dorm_pairs(d_id)
         members = await db.get_dorm_members(d_id)
         members_by_id = {m["user_id"]: m["name"] for m in members}
@@ -332,16 +334,17 @@ async def list_active_dorms(request: Request) -> Any:
     return results
 
 @app.get("/api/dorms/default", response_class=JSONResponse)
-async def get_default_dorm() -> Dict[str, Any]:
+async def get_default_dorm(request: Request) -> Dict[str, Any]:
     """Retrieve detailed live metrics for the default dorm only (never falls back to other dorms)."""
     default_gid = getattr(config, "DEFAULT_GROUP_ID", -1002378440774)
     dorm = await db.get_dorm(default_gid)
     if not dorm:
         raise HTTPException(status_code=404, detail="Default dorm not found in system")
-    return await get_dorm_detail(str(dorm["dorm_id"]))
+    await _require_dorm_member(request, dorm)
+    return await get_dorm_detail(str(dorm["dorm_id"]), request)
 
 @app.get("/api/dorms/{dorm_identifier}", response_class=JSONResponse)
-async def get_dorm_detail(dorm_identifier: str) -> Dict[str, Any]:
+async def get_dorm_detail(dorm_identifier: str, request: Request = None) -> Dict[str, Any]:
     """Detailed live metrics for a dorm by its private dorm_code (or default dorm ID)."""
     dorm = None
     clean_id = dorm_identifier.strip()
@@ -361,6 +364,8 @@ async def get_dorm_detail(dorm_identifier: str) -> Dict[str, Any]:
 
     if not dorm:
         raise HTTPException(status_code=404, detail=f"Dorm '{dorm_identifier}' not found")
+    if request is not None:
+        await _require_dorm_member(request, dorm)
 
     dorm_id = dorm["dorm_id"]
     pairs = await db.get_dorm_pairs(dorm_id)
@@ -516,7 +521,7 @@ async def get_dorm_detail(dorm_identifier: str) -> Dict[str, Any]:
     }
 
 @app.get("/api/dorms/code/{dorm_code}", response_class=JSONResponse)
-async def get_dorm_by_code_endpoint(dorm_code: str) -> Dict[str, Any]:
+async def get_dorm_by_code_endpoint(dorm_code: str, request: Request) -> Dict[str, Any]:
     """Detailed live metrics for a dorm looked up by its dorm code."""
     raw = (dorm_code or "").replace("`", "").replace("'", "").replace('"', '').replace("#", "").strip()
     clean_code = raw.upper()
@@ -525,11 +530,13 @@ async def get_dorm_by_code_endpoint(dorm_code: str) -> Dict[str, Any]:
     dorm = await db.get_dorm_by_code(clean_code)
     if not dorm:
         raise HTTPException(status_code=404, detail=f"Dorm with code '{dorm_code}' not found")
-    return await get_dorm_detail(dorm["dorm_code"])
+    await _require_dorm_member(request, dorm)
+    return await get_dorm_detail(dorm["dorm_code"], request)
 
 @app.get("/api/dorms/code/{dorm_code}/events")
 async def stream_dorm_events(dorm_code: str, request: Request) -> StreamingResponse:
     """Server-Sent Events stream pushing immediate updates when a dorm's status changes."""
+    user_id = _require_dashboard_user(request)
     raw = (dorm_code or "").replace("`", "").replace("'", "").replace('"', '').replace("#", "").strip()
     clean_code = raw.upper()
     if not clean_code:
@@ -537,6 +544,7 @@ async def stream_dorm_events(dorm_code: str, request: Request) -> StreamingRespo
     dorm = await db.get_dorm_by_code(clean_code)
     if not dorm:
         raise HTTPException(status_code=404, detail=f"Dorm with code '{dorm_code}' not found")
+    await _require_dorm_member(request, dorm)
     dorm_id = dorm["dorm_id"]
 
     async def event_stream():
@@ -744,21 +752,21 @@ async def approve_duty_from_dashboard(
     }
 
 @app.get("/api/dorms/{dorm_identifier}/schedule", response_class=JSONResponse)
-async def get_dorm_schedule(dorm_identifier: str) -> List[Dict[str, Any]]:
+async def get_dorm_schedule(dorm_identifier: str, request: Request) -> List[Dict[str, Any]]:
     """Convenience endpoint returning rotation schedule for a dorm."""
-    detail = await get_dorm_detail(dorm_identifier)
+    detail = await get_dorm_detail(dorm_identifier, request)
     return detail.get("schedule", [])
 
 @app.get("/api/dorms/{dorm_identifier}/fines", response_class=JSONResponse)
-async def get_dorm_fines(dorm_identifier: str) -> List[Dict[str, Any]]:
+async def get_dorm_fines(dorm_identifier: str, request: Request) -> List[Dict[str, Any]]:
     """Convenience endpoint returning unpaid fines summary for a dorm."""
-    detail = await get_dorm_detail(dorm_identifier)
+    detail = await get_dorm_detail(dorm_identifier, request)
     return detail.get("fines", [])
 
 @app.get("/api/dorms/{dorm_identifier}/leaderboard", response_class=JSONResponse)
-async def get_dorm_leaderboard(dorm_identifier: str) -> List[Dict[str, Any]]:
+async def get_dorm_leaderboard(dorm_identifier: str, request: Request) -> List[Dict[str, Any]]:
     """Convenience endpoint returning Tsidat token leaderboard for a dorm."""
-    detail = await get_dorm_detail(dorm_identifier)
+    detail = await get_dorm_detail(dorm_identifier, request)
     return detail.get("leaderboard", [])
 
 @app.get("/fines", include_in_schema=False)

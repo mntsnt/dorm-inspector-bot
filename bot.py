@@ -187,6 +187,15 @@ def main() -> None:
         while True:
             time.sleep(30)
 
+    if getattr(config, "DATABASE_URL", ""):
+        try:
+            import db
+            if not db.is_postgres():
+                raise RuntimeError("PostgreSQL configuration was not activated.")
+        except Exception as exc:
+            logger.critical("FATAL: Persistent PostgreSQL database is unavailable: %s", exc)
+            raise
+
     if not config.GROUP_ID or not config.ADMIN_ID:
         logger.info("GROUP_ID or ADMIN_ID not set. Running in Universal Multi-Tenant mode. Dorms can onboard via /setup.")
     else:

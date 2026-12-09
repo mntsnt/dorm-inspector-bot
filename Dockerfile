@@ -1,5 +1,5 @@
 # Dockerfile for Dorm Inspector Bot
-FROM python:3.11-slim
+FROM python:3.11-slim-bookworm
 
 # Prevent Python from buffering stdout/stderr and writing bytecode
 ENV PYTHONDONTWRITEBYTECODE=1

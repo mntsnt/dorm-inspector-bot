@@ -8,10 +8,10 @@ __pycache__/
 
 # SQLite databases
 *.db
-!dorm_inspector.db
 *.db-journal
 *.db-wal
 *.db-shm
+members.json
 
 # Archives
 *.rar
