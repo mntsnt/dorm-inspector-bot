@@ -298,7 +298,7 @@ async def list_active_dorms(request: Request) -> Any:
         week_info = get_dorm_week_info(d, pairs, members_by_id, target_date=current_date)
         week_record = await db.get_week(week_info.week_start, dorm_id=d_id) if week_info else None
         _, eff_names, _, _ = get_effective_cleaners(week_info, week_record, members_by_id)
-        cleaner1_name = eff_names[0] if len(eff_names) > 0 else "TBD"
+        cleaner1_name = eff_names[0] if len(eff_names) > 0 else "No cleaner assigned"
         cleaner2_name = eff_names[1] if len(eff_names) > 1 else ""
         if not week_info or week_info.week_number < 1:
             duty_status = f"Starts {d.get('start_date', 'Soon')}"
@@ -453,7 +453,7 @@ async def get_dorm_detail(dorm_identifier: str, request: Request = None) -> Dict
                     "week_start": fw.week_start,
                     "monday": fw.monday_date.strftime("%b %d"),
                     "friday": fw.friday_date.strftime("%b %d"),
-                    "cleaner1": fw_names[0] if len(fw_names) > 0 else "TBD",
+                    "cleaner1": fw_names[0] if len(fw_names) > 0 else "No cleaner assigned",
                     "cleaner2": fw_names[1] if len(fw_names) > 1 else "",
                     "cleaner3": fw_names[2] if len(fw_names) > 2 else "",
                     "cleaners_display": fw_disp,
@@ -486,7 +486,7 @@ async def get_dorm_detail(dorm_identifier: str, request: Request = None) -> Dict
         _, cleaner_names_list, cleaners_disp, _ = get_effective_cleaners(week_info, week_record, members_by_id)
     else:
         cleaner_names_list = []
-        cleaners_disp = "TBD"
+        cleaners_disp = "Schedule not configured"
 
     return {
         "dorm_id": dorm_id,
@@ -499,7 +499,7 @@ async def get_dorm_detail(dorm_identifier: str, request: Request = None) -> Dict
         "current_week": {
             "week_number": week_info.week_number if week_info else 0,
             "week_start": week_info.week_start if week_info else "",
-            "cleaner1": cleaner_names_list[0] if len(cleaner_names_list) > 0 else "TBD",
+            "cleaner1": cleaner_names_list[0] if len(cleaner_names_list) > 0 else "No cleaner assigned",
             "cleaner2": cleaner_names_list[1] if len(cleaner_names_list) > 1 else "",
             "cleaner3": cleaner_names_list[2] if len(cleaner_names_list) > 2 else "",
             "cleaners_display": cleaners_disp,
@@ -1615,7 +1615,7 @@ DASHBOARD_HTML = """<!DOCTYPE html>
                 <span class="w-5 h-5 rounded border border-white/30 text-white font-mono font-bold flex items-center justify-center text-[10px] bg-white/5">${idx + 1}</span>
                 <div>
                   <p class="text-[9px] text-white/40 uppercase font-mono">Cleaner ${idx + 1}</p>
-                  <p class="font-bold text-white text-xs">${cName || 'TBD'}</p>
+                  <p class="font-bold text-white text-xs">${cName || 'No cleaner assigned'}</p>
                 </div>
               </div>
               <span class="text-[10px] ${tagClass}">${cleanerTag}</span>

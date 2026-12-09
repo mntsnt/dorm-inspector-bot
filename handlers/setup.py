@@ -777,14 +777,18 @@ async def setup_launch_callback(update: Update, context: ContextTypes.DEFAULT_TY
         else:
             pair_lines.append(f"• **Week {idx}:** {', '.join(cnames[:-1])} & {cnames[-1]}")
 
-    code = dorm.get("dorm_code") or "DORM-101"
-    dash_base = getattr(config, "DASHBOARD_URL", "https://inspector.app.aletcloud.com").rstrip("/")
-    dash_url = f"{dash_base}/?code={code}"
+    code = (dorm.get("dorm_code") or "").strip()
+    dash_url = config.get_dorm_dashboard_url(code)
+    dashboard_line = (
+        f"🌐 Live Website: [Open Dashboard]({dash_url})"
+        if dash_url
+        else "⚠️ Dashboard link unavailable: this dorm has no unique code assigned."
+    )
 
     launch_msg = (
         f"🎉 **{dorm['dorm_name']} is now ACTIVE!**\n\n"
-        f"🔑 Dorm Code: `{code}`\n"
-        f"🌐 Live Website: [Open Dashboard]({dash_url})\n\n"
+        f"🔑 Dorm Code: `{code or 'Unavailable'}`\n"
+        f"{dashboard_line}\n\n"
         f"Total Roommates: **{len(members)}**\n"
         f"Cleaners: **{team_size} per week**\n"
         f"Rotation starts: **Monday, {start_monday.strftime('%b %d')}**\n\n"

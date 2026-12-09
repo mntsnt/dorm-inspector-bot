@@ -11,6 +11,7 @@ import os
 from pathlib import Path
 import sys
 from typing import Dict, List, Optional, Tuple
+from urllib.parse import urlencode
 
 # Try loading .env if python-dotenv is installed
 try:
@@ -285,6 +286,13 @@ _raw_dash = os.getenv("DASHBOARD_URL", "https://inspector.app.aletcloud.com").rs
 if "dorm-inspector-bot" in _raw_dash or not _raw_dash.startswith("http"):
     _raw_dash = "https://inspector.app.aletcloud.com"
 DASHBOARD_URL = _raw_dash
+
+def get_dorm_dashboard_url(dorm_code: Optional[str]) -> Optional[str]:
+    """Return a dorm-scoped dashboard URL, or None when no unique code is available."""
+    code = (dorm_code or "").strip()
+    if not code:
+        return None
+    return f"{DASHBOARD_URL}/?{urlencode({'code': code})}"
 
 DB_PATH = BASE_DIR / os.getenv("DB_NAME", "dorm_inspector.db")
 DATABASE_URL = os.getenv("DATABASE_URL", "").strip().strip('"').strip("'")

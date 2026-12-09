@@ -369,14 +369,17 @@ async def build_dorm_context(dorm_id: int, user_id: Optional[int] = None) -> str
                 f"Guideline: Treat as dorm manager and helpful friend.{behavior_notes}"
             )
 
-    dorm_code = dorm.get("dorm_code") or "DORM-101" if dorm else "DORM-101"
-    dash_base = getattr(config, "DASHBOARD_URL", "https://inspector.app.aletcloud.com").rstrip("/")
-    dash_url = f"{dash_base}/?code={dorm_code}"
+    dorm_code = (dorm.get("dorm_code") or "").strip() if dorm else ""
+    dash_url = config.get_dorm_dashboard_url(dorm_code)
+    dashboard_context = (
+        f"Dorm Code: {dorm_code}\nWebsite: {dash_url}\n"
+        if dash_url
+        else "Dorm Code: Unavailable\nWebsite: Unavailable (no unique dorm code configured)\n"
+    )
 
     return (
         f"Dorm: {d_name}\n"
-        f"Dorm Code: {dorm_code}\n"
-        f"Website: {dash_url}\n"
+        f"{dashboard_context}"
         f"Today's Date: {today_str}\n"
         f"All Roommates: {all_roommates_str}\n"
         f"Telegram Username Directory (Use ONLY when urgently summoning someone to look at the chat): {uname_dir_str}\n"
@@ -547,9 +550,8 @@ def fallback_inspector_reply(
     partner = context_lines.get("Partner", "")
     fine_amount_match = re.search(r"Fine Amount:\s*(\d+)\s*ETB", dorm_context)
     fine_amount = int(fine_amount_match.group(1)) if fine_amount_match else 100
-    dorm_code = context_lines.get("Dorm Code", "DORM-101")
-    dash_base = getattr(config, "DASHBOARD_URL", "https://inspector.app.aletcloud.com").rstrip("/")
-    website = context_lines.get("Website", f"{dash_base}/?code={dorm_code}")
+    dorm_code = context_lines.get("Dorm Code", "Unavailable")
+    website = context_lines.get("Website", "")
 
     # Extract cleaner names from Current Duty line if available
     c1 = "Cleaner 1"
@@ -715,6 +717,8 @@ def fallback_inspector_reply(
 
     # 9. Question about dorm code / website / dashboard
     if any(k in p_lower for k in ("code", "website", "dashboard", "site", "link", "url", "portal")):
+        if not website or not dorm_code or dorm_code == "Unavailable":
+            return "This dorm's dashboard link is unavailable because it has no unique dorm code configured. Ask the dorm admin to check /code."
         return f"Dorm code is {dorm_code}. View live status at {website}."
 
     # 9b. Question about AI status, why repeating, or if AI is working

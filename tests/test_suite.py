@@ -2487,11 +2487,48 @@ class TestDormInspectorBot(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(btn_with_code.text, "🌐 Open Dashboard")
         self.assertEqual(btn_with_code.url, "https://inspector.app.aletcloud.com/?code=DORM-PCJK-LPR7")
 
-        # Without dorm code
+        # Without dorm code, never open the dashboard root (which may restore another dorm).
         kb_no_code = commands.get_main_menu_inline_keyboard(is_cleaner=False, dorm_code=None)
-        btn_no_code = kb_no_code.inline_keyboard[-1][-1]
-        self.assertEqual(btn_no_code.text, "🌐 Open Dashboard")
-        self.assertEqual(btn_no_code.url, "https://inspector.app.aletcloud.com/")
+        self.assertFalse(any(
+            button.text == "🌐 Open Dashboard"
+            for row in kb_no_code.inline_keyboard
+            for button in row
+        ))
+
+        kb_other_dorm = commands.get_main_menu_inline_keyboard(
+            is_cleaner=False,
+            dorm_code="DORM-OTHER-123",
+        )
+        other_dorm_button = next(
+            button
+            for row in kb_other_dorm.inline_keyboard
+            for button in row
+            if button.text == "🌐 Open Dashboard"
+        )
+        self.assertEqual(
+            other_dorm_button.url,
+            "https://inspector.app.aletcloud.com/?code=DORM-OTHER-123",
+        )
+
+    async def test_dashboard_missing_schedule_does_not_show_tbd_as_cleaner(self):
+        """A dorm with no pairs reports that its schedule is missing, not a fake cleaner name."""
+        import web
+
+        await db.init_db()
+        dorm_id = -1005555999
+        await db.create_or_update_dorm(
+            dorm_id=dorm_id,
+            admin_id=777008,
+            dorm_name="Unscheduled Dorm",
+            start_date="2026-12-07",
+        )
+        dorm = await db.get_dorm(dorm_id)
+
+        dashboard = await web.get_dorm_detail(dorm["dorm_code"])
+
+        self.assertEqual(dashboard["current_week"]["cleaners_display"], "Schedule not configured")
+        self.assertEqual(dashboard["current_week"]["cleaner1"], "No cleaner assigned")
+        self.assertNotIn("TBD", str(dashboard["current_week"]))
 
     async def test_ai_flexible_response_length_and_username_mentions(self):
         """Verify the Inspector supports flexible length (short vs detailed) and usernames."""
@@ -3294,6 +3331,41 @@ class TestDormInspectorBot(unittest.IsolatedAsyncioTestCase):
             resolved_clean = await cleaning._resolve_user_active_dorm(uid)
             self.assertIsNotNone(resolved_clean)
             self.assertEqual(resolved_clean[0]["dorm_id"], dorm_duty)
+
+    async def test_multi_dorm_user_dm_fails_closed_when_dorm_is_ambiguous(self):
+        """A multi-dorm user without a unique active assignment is not sent to an arbitrary dorm."""
+        from handlers import commands
+
+        await db.init_db()
+        dorm_a = -1005555997
+        dorm_b = -1005555998
+        uid = 777005
+
+        for dorm_id, admin_id, name in (
+            (dorm_a, 777006, "Future Dorm A"),
+            (dorm_b, 777007, "Future Dorm B"),
+        ):
+            await db.create_or_update_dorm(
+                dorm_id=dorm_id,
+                admin_id=admin_id,
+                dorm_name=name,
+                start_date="2026-12-07",
+            )
+            await db.add_dorm_member(dorm_id, admin_id, f"Admin{admin_id}")
+            await db.set_dorm_pairs(dorm_id, [(uid, admin_id)])
+
+        await db.add_dorm_member(dorm_a, uid, "UserY")
+        with db._get_connection() as conn:
+            conn.execute(
+                "INSERT INTO dorm_members (dorm_id, user_id, name, chat_id) VALUES (?, ?, ?, ?)",
+                (dorm_b, uid, "UserY", uid),
+            )
+            conn.commit()
+
+        with patch("config.get_current_date", return_value=date(2026, 11, 24)):
+            resolved = await commands._resolve_user_dorm(uid)
+
+        self.assertIsNone(resolved)
 
     async def test_swap_and_name_sync_across_bot_scheduler_ai_and_web(self):
         """Swaps and /name updates persist in DB, survive restarts, and sync across commands, AI, scheduler, and web."""

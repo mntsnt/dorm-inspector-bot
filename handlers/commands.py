@@ -36,6 +36,12 @@ import db
 
 logger = logging.getLogger(__name__)
 
+def _dashboard_button(dorm_code: Optional[str]) -> Optional[InlineKeyboardButton]:
+    url = config.get_dorm_dashboard_url(dorm_code)
+    if not url:
+        return None
+    return InlineKeyboardButton("🌐 Open Dashboard", url=url)
+
 async def check_member_permission(user_id: int, dorm_id: Optional[int] = None) -> bool:
     """Return True if user is a registered member of the target dorm (or any active dorm if dorm_id is None)."""
     default_gid = getattr(config, "DEFAULT_GROUP_ID", -1002378440774)
@@ -70,12 +76,13 @@ async def reject_non_member(update: Update) -> None:
         )
 
 async def _resolve_user_dorm(user_id: int) -> Optional[Dict[str, Any]]:
-    """Resolve the active dorm for a user in private chat, prioritizing any dorm with pending duty."""
+    """Resolve a private-chat dorm only when membership or active duty identifies it unambiguously."""
     user_dorms = await db.get_user_dorms(user_id)
     if user_dorms:
         if len(user_dorms) > 1:
             from scheduler import get_dorm_week_info
-            approver_dorm = None
+            cleaner_dorms = []
+            approver_dorms = []
             for d in user_dorms:
                 d_id = d["dorm_id"]
                 pairs = await db.get_dorm_pairs(d_id)
@@ -91,11 +98,14 @@ async def _resolve_user_dorm(user_id: int) -> Optional[Dict[str, Any]]:
                 )
                 is_open = (not rec) or (rec.get("final_status") == "pending")
                 if is_open and user_id in c_ids:
-                    return d
-                if rec and rec.get("final_status") == "pending" and rec.get("approver_id") == user_id and not approver_dorm:
-                    approver_dorm = d
-            if approver_dorm:
-                return approver_dorm
+                    cleaner_dorms.append(d)
+                if rec and rec.get("final_status") == "pending" and rec.get("approver_id") == user_id:
+                    approver_dorms.append(d)
+            if len(cleaner_dorms) == 1:
+                return cleaner_dorms[0]
+            if not cleaner_dorms and len(approver_dorms) == 1:
+                return approver_dorms[0]
+            return None
         return user_dorms[0]
     default_gid = getattr(config, "DEFAULT_GROUP_ID", -1002378440774)
     if user_id == getattr(config, "ADMIN_ID", 6163528558):
@@ -177,11 +187,10 @@ def get_main_menu_inline_keyboard(
     dorm_code: Optional[str] = None
 ) -> InlineKeyboardMarkup:
     """Main menu grid for one-tap navigation. Submit Cleaning only shown if user is cleaner."""
-    dash_base = getattr(config, "DASHBOARD_URL", "https://inspector.app.aletcloud.com").rstrip("/")
-    dash_url = f"{dash_base}/?code={dorm_code}" if dorm_code else f"{dash_base}/"
+    dashboard_button = _dashboard_button(dorm_code)
 
     if is_cleaner:
-        return InlineKeyboardMarkup([
+        rows = [
             [
                 InlineKeyboardButton("📋 Status", callback_data="menu_status"),
                 InlineKeyboardButton("📅 Schedule", callback_data="menu_schedule"),
@@ -198,11 +207,14 @@ def get_main_menu_inline_keyboard(
                 InlineKeyboardButton("🪙 Tsidat Tokens", callback_data="menu_tsidat"),
                 InlineKeyboardButton("🎲 Dorm Roulette", callback_data="menu_spin"),
             ],
-            [
-                InlineKeyboardButton("🌐 Open Dashboard", url=dash_url),
-            ],
-        ])
+        ]
+        if dashboard_button:
+            rows.append([dashboard_button])
+        return InlineKeyboardMarkup(rows)
 
+    final_row = [InlineKeyboardButton("ℹ️ Help", callback_data="menu_help")]
+    if dashboard_button:
+        final_row.append(dashboard_button)
     return InlineKeyboardMarkup([
         [
             InlineKeyboardButton("📋 Status", callback_data="menu_status"),
@@ -216,10 +228,7 @@ def get_main_menu_inline_keyboard(
             InlineKeyboardButton("🪙 Tsidat Tokens", callback_data="menu_tsidat"),
             InlineKeyboardButton("🎲 Dorm Roulette", callback_data="menu_spin"),
         ],
-        [
-            InlineKeyboardButton("ℹ️ Help", callback_data="menu_help"),
-            InlineKeyboardButton("🌐 Open Dashboard", url=dash_url),
-        ],
+        final_row,
     ])
 
 def get_reply_keyboard(is_cleaner: bool = False) -> ReplyKeyboardMarkup:
@@ -288,7 +297,7 @@ async def get_dorm_main_menu_text(
         first_cleaners = " & ".join(
             members_by_id.get(cleaner_id, f"ID {cleaner_id}")
             for cleaner_id in first_cleaner_ids if cleaner_id
-        ) or "TBD"
+        ) or "No cleaner assigned"
         start_date_str = dorm.get("start_date") or getattr(config, "START_DATE_STR", "2026-11-23")
         return (
             f"{dorm_prefix}Hi **{member_name}**!\n\n"
@@ -345,15 +354,12 @@ def get_main_menu_text(member_name: str, connected_info: Optional[str] = None, d
 # ---------------------------------------------------------------------------
 async def get_status_content(user_id: Optional[int] = None, dorm_id: Optional[int] = None) -> Tuple[str, InlineKeyboardMarkup]:
     """Generate status report text and navigation buttons."""
-    dash_base = getattr(config, "DASHBOARD_URL", "https://inspector.app.aletcloud.com").rstrip("/")
-    default_dash = f"{dash_base}/"
     fallback_kb = InlineKeyboardMarkup([
         [
             InlineKeyboardButton("Schedule", callback_data="menu_schedule"),
             InlineKeyboardButton("Fines", callback_data="menu_fines"),
         ],
         [
-            InlineKeyboardButton("🌐 Open Dashboard", url=default_dash),
             InlineKeyboardButton("Main Menu", callback_data="menu_home"),
         ]
     ])
@@ -368,8 +374,8 @@ async def get_status_content(user_id: Optional[int] = None, dorm_id: Optional[in
         return "No active cleaning schedule found. Send /setup to configure your dorm.", fallback_kb
 
     resolved_id = dorm["dorm_id"]
-    dorm_code = dorm.get("dorm_code") or "DORM-101"
-    dash_url = f"{dash_base}/?code={dorm_code}"
+    dorm_code = (dorm.get("dorm_code") or "").strip()
+    dashboard_button = _dashboard_button(dorm_code)
 
     pairs = await db.get_dorm_pairs(resolved_id)
     members = await db.get_dorm_members(resolved_id)
@@ -386,39 +392,25 @@ async def get_status_content(user_id: Optional[int] = None, dorm_id: Optional[in
     if user_id and week_info and week_info.week_number >= 1 and not is_completed_duty:
         is_cleaner = user_id in eff_cleaner_ids
 
-    if is_cleaner:
-        keyboard = InlineKeyboardMarkup([
-            [
-                InlineKeyboardButton("Schedule", callback_data="menu_schedule"),
-                InlineKeyboardButton("Submit Cleaning", callback_data="menu_done"),
-            ],
-            [
-                InlineKeyboardButton("🌐 Open Dashboard", url=dash_url),
-                InlineKeyboardButton("Main Menu", callback_data="menu_home"),
-            ]
-        ])
-    else:
-        keyboard = InlineKeyboardMarkup([
-            [
-                InlineKeyboardButton("Schedule", callback_data="menu_schedule"),
-                InlineKeyboardButton("Fines", callback_data="menu_fines"),
-            ],
-            [
-                InlineKeyboardButton("🌐 Open Dashboard", url=dash_url),
-                InlineKeyboardButton("Main Menu", callback_data="menu_home"),
-            ]
-        ])
+    action_row = [
+        InlineKeyboardButton("Schedule", callback_data="menu_schedule"),
+        InlineKeyboardButton("Submit Cleaning", callback_data="menu_done")
+        if is_cleaner else InlineKeyboardButton("Fines", callback_data="menu_fines"),
+    ]
+    dashboard_row = [dashboard_button] if dashboard_button else []
+    dashboard_row.append(InlineKeyboardButton("Main Menu", callback_data="menu_home"))
+    keyboard = InlineKeyboardMarkup([action_row, dashboard_row])
 
     if not week_info or week_info.week_number < 1:
         start_date = dorm.get("start_date", "Soon")
-        first_cleaners = "TBD"
+        first_cleaners = "Schedule not configured"
         if pairs:
             c1 = members_by_id.get(pairs[0]["cleaner1_id"], f"ID {pairs[0]['cleaner1_id']}")
             c2 = members_by_id.get(pairs[0]["cleaner2_id"], f"ID {pairs[0]['cleaner2_id']}")
             first_cleaners = f"**{c1}** & **{c2}**"
         msg = (
             f"Cleaning has not started yet for **{dorm['dorm_name']}**.\n"
-            f"🔑 **Dorm Code:** `{dorm_code}`\n\n"
+            f"🔑 **Dorm Code:** `{dorm_code or 'Unavailable'}`\n\n"
             f"Starts: {start_date}\n"
             f"First cleaners: {first_cleaners}"
         )
@@ -475,7 +467,7 @@ async def get_status_content(user_id: Optional[int] = None, dorm_id: Optional[in
     msg = (
         f"**{dorm['dorm_name']}** — Week #{week_info.week_number} "
         f"({week_info.monday_date.strftime('%b %d')} – {week_info.friday_date.strftime('%b %d')})\n"
-        f"🔑 **Dorm Code:** `{dorm_code}`\n\n"
+        f"🔑 **Dorm Code:** `{dorm_code or 'Unavailable'}`\n\n"
         f"Cleaners: **{cleaner_display}**\n"
         f"Approver: **{approver_name}**\n"
         f"Status: {duty_state}"
@@ -485,29 +477,26 @@ async def get_status_content(user_id: Optional[int] = None, dorm_id: Optional[in
 async def get_schedule_content(dorm_id: Optional[int] = None, user_id: Optional[int] = None) -> Tuple[str, InlineKeyboardMarkup]:
     """Generate 4-week schedule text and navigation buttons."""
     dorm = await _resolve_target_dorm(dorm_id=dorm_id, user_id=user_id)
-    dorm_code = dorm.get("dorm_code") or "DORM-101" if dorm else "DORM-101"
-    dash_base = getattr(config, "DASHBOARD_URL", "https://inspector.app.aletcloud.com").rstrip("/")
-    dash_url = f"{dash_base}/?code={dorm_code}" if dorm_code else f"{dash_base}/"
 
+    if user_id is not None and dorm_id is not None:
+        member = await db.get_dorm_member(dorm_id, user_id)
+        if not member:
+            return "You are not a member of this dorm.", _schedule_navigation_keyboard()
+
+    dorm = await _resolve_target_dorm(dorm_id=dorm_id, user_id=user_id)
+    if not dorm:
+        return "No active cleaning schedule found. Send /setup to configure your dorm.", _schedule_navigation_keyboard()
+
+    dashboard_button = _dashboard_button(dorm.get("dorm_code"))
+    dashboard_row = [dashboard_button] if dashboard_button else []
+    dashboard_row.append(InlineKeyboardButton("Main Menu", callback_data="menu_home"))
     keyboard = InlineKeyboardMarkup([
         [
             InlineKeyboardButton("Status", callback_data="menu_status"),
             InlineKeyboardButton("Fines", callback_data="menu_fines"),
         ],
-        [
-            InlineKeyboardButton("🌐 Open Dashboard", url=dash_url),
-            InlineKeyboardButton("Main Menu", callback_data="menu_home"),
-        ]
+        dashboard_row
     ])
-
-    if user_id is not None and dorm_id is not None:
-        member = await db.get_dorm_member(dorm_id, user_id)
-        if not member:
-            return "You are not a member of this dorm.", keyboard
-
-    dorm = await _resolve_target_dorm(dorm_id=dorm_id, user_id=user_id)
-    if not dorm:
-        return "No active cleaning schedule found. Send /setup to configure your dorm.", keyboard
 
     resolved_id = dorm["dorm_id"]
     pairs = await db.get_dorm_pairs(resolved_id)
@@ -546,6 +535,15 @@ async def get_schedule_content(dorm_id: Optional[int] = None, user_id: Optional[
             lines.append(f"• Week {w.week_number} ({date_str}){tag}: {disp}")
 
     return "\n".join(lines), keyboard
+
+def _schedule_navigation_keyboard() -> InlineKeyboardMarkup:
+    return InlineKeyboardMarkup([
+        [
+            InlineKeyboardButton("Status", callback_data="menu_status"),
+            InlineKeyboardButton("Fines", callback_data="menu_fines"),
+        ],
+        [InlineKeyboardButton("Main Menu", callback_data="menu_home")]
+    ])
 
 async def get_fines_content(dorm_id: Optional[int] = None, user_id: Optional[int] = None) -> Tuple[str, InlineKeyboardMarkup]:
     """Generate unpaid fines ledger text and navigation buttons."""
@@ -854,7 +852,7 @@ async def start_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -> N
                         "You will receive duty announcements, reminders, and verification prompts here in DM."
                     )
                 is_cleaner, _, _ = await get_user_week_role(user.id, dorm_id=dorm["dorm_id"])
-                code = dorm.get("dorm_code") or "DORM-101"
+                code = dorm.get("dorm_code")
                 await update.effective_message.reply_text(
                     welcome_dm,
                     reply_markup=get_reply_keyboard(is_cleaner=is_cleaner),
@@ -900,7 +898,14 @@ async def start_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -> N
     if chat.type == "private":
         target_dorm = await _resolve_user_dorm(user.id)
         if not target_dorm:
-            await reject_non_member(update)
+            user_dorms = await db.get_user_dorms(user.id)
+            if len(user_dorms) > 1:
+                await update.effective_message.reply_text(
+                    "You are registered in multiple dorms, and I can't determine which one to open. "
+                    "Send /start in the dorm group you want to open."
+                )
+            else:
+                await reject_non_member(update)
             return
         dorm_id = target_dorm["dorm_id"]
 
@@ -965,7 +970,7 @@ async def start_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -> N
 
         target_dorm_id = target_dorm["dorm_id"] if target_dorm else None
         is_cleaner, _, _ = await get_user_week_role(user.id, dorm_id=target_dorm_id)
-        dorm_code = target_dorm.get("dorm_code") or "DORM-101" if target_dorm else "DORM-101"
+        dorm_code = target_dorm.get("dorm_code") if target_dorm else None
 
         welcome_text = await get_dorm_main_menu_text(member_name, connected_info=conn_str, dorm=target_dorm, is_cleaner=is_cleaner)
         inline_markup = get_main_menu_inline_keyboard(is_cleaner=is_cleaner, dorm_code=dorm_code)
@@ -1284,7 +1289,10 @@ async def menu_callback_handler(update: Update, context: ContextTypes.DEFAULT_TY
 
     dorm = await _resolve_user_dorm(user.id)
     if not dorm:
-        await query.answer("You are not registered in any active dorm.", show_alert=True)
+        await query.answer(
+            "I can't determine which dorm to open. Use /start in your dorm group or ask its admin.",
+            show_alert=True
+        )
         return
     dorm_id = dorm["dorm_id"]
 
@@ -1297,7 +1305,7 @@ async def menu_callback_handler(update: Update, context: ContextTypes.DEFAULT_TY
     keyboard: Optional[InlineKeyboardMarkup] = None
 
     if action == "menu_home":
-        code = dorm.get("dorm_code") or "DORM-101"
+        code = dorm.get("dorm_code")
         text = await get_dorm_main_menu_text(member_name, dorm=dorm, is_cleaner=is_cleaner)
         keyboard = get_main_menu_inline_keyboard(is_cleaner=is_cleaner, dorm_code=code)
     elif action == "menu_status":
@@ -1550,9 +1558,14 @@ async def dorm_code_command(update: Update, context: ContextTypes.DEFAULT_TYPE) 
         await msg.reply_text("You are not a member of this dorm.")
         return
 
-    code = dorm.get("dorm_code") or "DORM-101"
-    dash_base = getattr(config, "DASHBOARD_URL", "https://inspector.app.aletcloud.com").rstrip("/")
-    web_url = f"{dash_base}/?code={code}"
+    code = (dorm.get("dorm_code") or "").strip()
+    web_url = config.get_dorm_dashboard_url(code)
+    if not web_url:
+        await msg.reply_text(
+            "This dorm has no unique dashboard code, so its dashboard link is unavailable. "
+            "Ask the dorm admin to check the dorm code."
+        )
+        return
 
     reply_text = (
         f"🔑 **Dorm Code for {dorm['dorm_name']}**\n\n"
@@ -1592,7 +1605,7 @@ async def set_dorm_code_command(update: Update, context: ContextTypes.DEFAULT_TY
         return
 
     if not context.args:
-        current_code = dorm.get("dorm_code") or "DORM-101"
+        current_code = dorm.get("dorm_code") or "Not assigned"
         await msg.reply_text(
             f"Usage: `/set_code <new_code>`\n\n"
             f"Current Code: `{current_code}`\n"
@@ -1607,8 +1620,10 @@ async def set_dorm_code_command(update: Update, context: ContextTypes.DEFAULT_TY
         await msg.reply_text(f"⚠️ {result}")
         return
 
-    dash_base = getattr(config, "DASHBOARD_URL", "https://inspector.app.aletcloud.com").rstrip("/")
-    web_url = f"{dash_base}/?code={result}"
+    web_url = config.get_dorm_dashboard_url(result)
+    if not web_url:
+        await msg.reply_text("The dorm code was saved, but its dashboard link could not be generated.")
+        return
     await msg.reply_text(
         f"✅ **Dorm Code Updated!**\n\n"
         f"New Code: `{result}`\n"
@@ -1710,7 +1725,7 @@ async def handle_name_reply(update: Update, context: ContextTypes.DEFAULT_TYPE) 
 
     dorm = await db.get_dorm(dorm_id) if dorm_id else None
     d_name = dorm["dorm_name"] if dorm else "your dorm"
-    code = dorm.get("dorm_code") if dorm else "DORM-101"
+    code = dorm.get("dorm_code") if dorm else None
     is_cleaner, _, _ = await get_user_week_role(user.id, dorm_id=dorm_id)
 
     await message.reply_text(
