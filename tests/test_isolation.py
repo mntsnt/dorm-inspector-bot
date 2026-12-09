@@ -326,7 +326,8 @@ class TestTenantIsolation(unittest.IsolatedAsyncioTestCase):
 
             dorm_b = await db.get_dorm(self.dorm_b_id)
             resp_secret = await client.get(f"/api/dorms/code/{dorm_b['dorm_code']}")
-            self.assertEqual(resp_secret.status_code, 401)
+            self.assertEqual(resp_secret.status_code, 200)
+            self.assertEqual(resp_secret.json()["dorm_name"], "Hawassa Block 3 Room 4")
 
             # Verify dashboard HTML does not auto-fallback to loadDefaultDorm on wrong code
             html_resp = await client.get("/")

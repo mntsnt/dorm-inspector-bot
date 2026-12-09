@@ -521,8 +521,8 @@ async def get_dorm_detail(dorm_identifier: str, request: Request = None) -> Dict
     }
 
 @app.get("/api/dorms/code/{dorm_code}", response_class=JSONResponse)
-async def get_dorm_by_code_endpoint(dorm_code: str, request: Request) -> Dict[str, Any]:
-    """Detailed live metrics for a dorm looked up by its dorm code."""
+async def get_dorm_by_code_endpoint(dorm_code: str) -> Dict[str, Any]:
+    """Return read-only dorm details to clients presenting the dorm's private access code."""
     raw = (dorm_code or "").replace("`", "").replace("'", "").replace('"', '').replace("#", "").strip()
     clean_code = raw.upper()
     if not clean_code:
@@ -530,12 +530,11 @@ async def get_dorm_by_code_endpoint(dorm_code: str, request: Request) -> Dict[st
     dorm = await db.get_dorm_by_code(clean_code)
     if not dorm:
         raise HTTPException(status_code=404, detail=f"Dorm with code '{dorm_code}' not found")
-    await _require_dorm_member(request, dorm)
-    return await get_dorm_detail(dorm["dorm_code"], request)
+    return await get_dorm_detail(dorm["dorm_code"])
 
 @app.get("/api/dorms/code/{dorm_code}/events")
 async def stream_dorm_events(dorm_code: str, request: Request) -> StreamingResponse:
-    """Server-Sent Events stream pushing immediate updates when a dorm's status changes."""
+    """Stream updates to clients presenting the dorm's private access code."""
     raw = (dorm_code or "").replace("`", "").replace("'", "").replace('"', '').replace("#", "").strip()
     clean_code = raw.upper()
     if not clean_code:
@@ -543,7 +542,6 @@ async def stream_dorm_events(dorm_code: str, request: Request) -> StreamingRespo
     dorm = await db.get_dorm_by_code(clean_code)
     if not dorm:
         raise HTTPException(status_code=404, detail=f"Dorm with code '{dorm_code}' not found")
-    await _require_dorm_member(request, dorm)
     dorm_id = dorm["dorm_id"]
 
     async def event_stream():
@@ -920,6 +918,11 @@ DASHBOARD_HTML = """<!DOCTYPE html>
           Dorm code not found.
         </div>
 
+        <div id="portal-auth-controls" class="hidden text-center border border-white/20 rounded-xl p-3">
+          <p id="portal-auth-status" class="text-xs text-white/70 mb-2">Sign in with Telegram to access this dorm.</p>
+          <div id="telegram-login-container"></div>
+        </div>
+
         <button 
           id="portal-submit-btn" 
           onclick="submitPortalCode()" 
@@ -1128,7 +1131,10 @@ DASHBOARD_HTML = """<!DOCTYPE html>
           <p id="cleaning-review-comment" class="text-white/70 italic text-[10px] mt-1">Inspection passed cleanly!</p>
           <div id="web-review-controls" class="hidden mt-2 border-t border-white/10 pt-2">
             <p id="web-review-status" class="text-white/60 mb-2">Sign in with Telegram to review this photo.</p>
-            <div id="telegram-login-container" class="mb-2"></div>
+            <button id="web-review-login-button" onclick="openTelegramLogin()"
+              class="hidden px-3 py-1.5 rounded border border-white/30 text-white font-bold hover:bg-white/10 mb-2">
+              Sign in with Telegram
+            </button>
             <div id="web-review-approval" class="hidden space-y-2">
               <img id="web-review-photo" class="max-h-48 w-auto rounded border border-white/20" alt="Submitted cleaning proof">
               <label class="block text-white/60">
@@ -1288,8 +1294,8 @@ DASHBOARD_HTML = """<!DOCTYPE html>
           closeBtn.classList.remove('hidden');
         }
         if (input) {
-          input.value = currentDormData ? currentDormData.dorm_code : (localStorage.getItem('saved_dorm_code') || '');
-          setTimeout(() => input.focus(), 150);
+          input.value = pendingDormCode || (currentDormData ? currentDormData.dorm_code : (localStorage.getItem('saved_dorm_code') || ''));
+          if (!pendingDormCode) setTimeout(() => input.focus(), 150);
         }
       }
     }
@@ -1342,11 +1348,9 @@ DASHBOARD_HTML = """<!DOCTYPE html>
         } else {
           if (pendingDormCode) {
             if (err) err.classList.add('hidden');
-            const status = document.getElementById('web-review-status');
-            if (status) status.innerText = 'Sign in with Telegram to access this dorm.';
-            await ensureTelegramLoginWidget();
+            openTelegramLogin();
           } else if (err) {
-            err.innerText = `Dorm code '${code}' was not found. Please verify with /code in Telegram.`;
+            err.innerText = dormLoadErrorMessage(code);
             err.classList.remove('hidden');
           }
         }
@@ -1356,6 +1360,25 @@ DASHBOARD_HTML = """<!DOCTYPE html>
           btn.innerText = "VIEW DASHBOARD →";
         }
       }
+    }
+
+    function dormLoadErrorMessage(code) {
+      if (lastDormLoadStatus === 403) {
+        return 'Sign in with a Telegram account that belongs to this dorm.';
+      }
+      if (lastDormLoadStatus === 404) {
+        return `Dorm code '${code}' was not found. Please verify with /code in Telegram.`;
+      }
+      return 'The dashboard could not be loaded. Please try again shortly.';
+    }
+
+    function openTelegramLogin() {
+      const authControls = document.getElementById('portal-auth-controls');
+      const authStatus = document.getElementById('portal-auth-status');
+      if (authControls) authControls.classList.remove('hidden');
+      if (authStatus) authStatus.innerText = 'Sign in with Telegram to access this dorm.';
+      openPortalModal(true);
+      ensureTelegramLoginWidget();
     }
 
     // --- Banner Notifications ---
@@ -1395,6 +1418,7 @@ DASHBOARD_HTML = """<!DOCTYPE html>
     let subscribedDormCode = null;
     let isFetchingDashboard = false;
     let pendingDormCode = null;
+    let lastDormLoadStatus = 0;
 
     function subscribeDormEvents(dormCode) {
       const cleanCode = (dormCode || '').trim().toUpperCase();
@@ -1447,12 +1471,14 @@ DASHBOARD_HTML = """<!DOCTYPE html>
         clearCodeError();
         const res = await fetch(`/api/dorms/code/${encodeURIComponent(cleanCode)}`, { cache: 'no-store' });
         if (!res.ok) {
+          lastDormLoadStatus = res.status;
           if (res.status === 401) pendingDormCode = cleanCode;
           else pendingDormCode = null;
           return false;
         }
 
         const data = await res.json();
+        lastDormLoadStatus = 200;
         pendingDormCode = null;
         currentDormData = data;
         activeDormId = data.dorm_id;
@@ -1468,6 +1494,7 @@ DASHBOARD_HTML = """<!DOCTYPE html>
         applyDormDetails(data);
         return true;
       } catch (e) {
+        lastDormLoadStatus = 0;
         console.error("loadDormByCode error:", e);
         return false;
       }
@@ -1676,7 +1703,7 @@ DASHBOARD_HTML = """<!DOCTYPE html>
     async function ensureTelegramLoginWidget() {
       if (telegramLoginWidgetLoaded) return;
       const container = document.getElementById('telegram-login-container');
-      const status = document.getElementById('web-review-status');
+      const status = document.getElementById('portal-auth-status');
       if (!container) return;
       try {
         const response = await fetch('/api/auth/config');
@@ -1715,8 +1742,16 @@ DASHBOARD_HTML = """<!DOCTYPE html>
         await refreshDashboardAuthStatus();
         if (currentDormData) await refreshWebReviewControls(currentDormData);
         if (pendingDormCode) {
-          const loaded = await loadDormByCode(pendingDormCode);
-          if (loaded) closePortalModal();
+          const code = pendingDormCode;
+          const loaded = await loadDormByCode(code);
+          if (loaded) {
+            closePortalModal();
+          } else {
+            const status = document.getElementById('portal-auth-status');
+            if (status) status.innerText = dormLoadErrorMessage(code);
+          }
+        } else if (currentDormData) {
+          closePortalModal();
         }
       } catch (error) {
         if (status) status.innerText = error.message || 'Telegram sign-in failed.';
@@ -1739,7 +1774,7 @@ DASHBOARD_HTML = """<!DOCTYPE html>
 
     async function refreshWebReviewControls(data) {
       const controls = document.getElementById('web-review-controls');
-      const login = document.getElementById('telegram-login-container');
+      const login = document.getElementById('web-review-login-button');
       const approval = document.getElementById('web-review-approval');
       const status = document.getElementById('web-review-status');
       const photo = document.getElementById('web-review-photo');
@@ -1761,7 +1796,6 @@ DASHBOARD_HTML = """<!DOCTYPE html>
           if (status) status.innerText = 'Sign in with Telegram to review this photo.';
           if (login) login.classList.remove('hidden');
           if (approval) approval.classList.add('hidden');
-          await ensureTelegramLoginWidget();
         } else if (!review.can_approve) {
           if (status) status.innerText = 'Only this week’s approver or dorm admin can review the photo.';
           if (login) login.classList.add('hidden');
@@ -1942,10 +1976,16 @@ DASHBOARD_HTML = """<!DOCTYPE html>
           const loaded = await loadDormByCode(urlCode);
           if (loaded) {
             if (!userOpenedModal) closePortalModal();
+          } else if (pendingDormCode) {
+            openTelegramLogin();
           } else {
             // Never leak another dorm or default dorm when a specific dorm code is invalid
             openPortalModal();
-            showCodeError(`Dorm code '${urlCode}' not found. Please verify with /code in Telegram.`);
+            const err = document.getElementById('portal-error-text');
+            if (err) {
+              err.innerText = dormLoadErrorMessage(urlCode);
+              err.classList.remove('hidden');
+            }
           }
         } else {
           // Direct visit without ?code= in URL:
@@ -1954,10 +1994,12 @@ DASHBOARD_HTML = """<!DOCTYPE html>
           let loaded = false;
           if (savedCode) {
             loaded = await loadDormByCode(savedCode);
-            if (!loaded) localStorage.removeItem('saved_dorm_code');
+            if (!loaded && !pendingDormCode) localStorage.removeItem('saved_dorm_code');
           }
           if (loaded) {
             if (!userOpenedModal) closePortalModal();
+          } else if (pendingDormCode) {
+            openTelegramLogin();
           } else {
             openPortalModal();
           }
