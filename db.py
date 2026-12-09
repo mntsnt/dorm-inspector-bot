@@ -25,6 +25,7 @@ DB_PATH = config.DB_PATH
 
 _pg_pool: Optional[Any] = None
 _pg_checked: bool = False
+_polling_lock_id = 7731001234567890123
 _dorm_change_listeners_lock = threading.Lock()
 _dorm_change_listeners: Set[Callable[[int], None]] = set()
 
@@ -77,6 +78,35 @@ def is_postgres() -> bool:
         _pg_checked = True
         _pg_pool = None
         raise RuntimeError(f"PostgreSQL is unreachable at {host_disp}: {e}") from e
+
+def acquire_polling_lock():
+    """Wait for exclusive PostgreSQL ownership before starting Telegram polling."""
+    db_url = getattr(config, "DATABASE_URL", "") or os.getenv("DATABASE_URL", "").strip().strip('"').strip("'")
+    if not db_url:
+        raise RuntimeError("DATABASE_URL is required for the Telegram polling lock.")
+
+    import psycopg2
+
+    lock_conn = psycopg2.connect(
+        db_url,
+        connect_timeout=5,
+        application_name="dorm-inspector-bot-polling-lock",
+    )
+    try:
+        lock_conn.autocommit = True
+        with lock_conn.cursor() as cursor:
+            logger.info("Waiting for exclusive Telegram polling ownership.")
+            cursor.execute("SELECT pg_advisory_lock(%s)", (_polling_lock_id,))
+        logger.info("Exclusive Telegram polling ownership acquired.")
+        return lock_conn
+    except Exception:
+        lock_conn.close()
+        raise
+
+def release_polling_lock(lock_conn: Any) -> None:
+    """Release PostgreSQL polling ownership by closing its dedicated connection."""
+    lock_conn.close()
+    logger.info("Exclusive Telegram polling ownership released.")
 
 def _sqlite_to_pg_query(query: str, escape_percent: bool = False) -> str:
     """Translate SQLite SQL syntax to PostgreSQL compatible SQL."""

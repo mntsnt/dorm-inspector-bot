@@ -140,6 +140,7 @@ Once everyone is connected, the admin taps **"🚀 Launch when roster is ready"*
 For dashboard photo review and approval, configure the dashboard's domain with BotFather (`/setdomain`) for this bot. Review actions require a valid Telegram Login session and are limited to the assigned approver, dorm admin, or global admin.
 
 For production, set `DATABASE_URL` to a reachable PostgreSQL instance. The application will initialize and use PostgreSQL exclusively when this variable is set; it will stop rather than silently write production data to a local SQLite database if PostgreSQL is unavailable.
+The bot uses a PostgreSQL advisory lock to allow only one active Telegram polling process per database. During rolling deployments, a new process waits for the old one to release the lock. Keep AletCloud replicas at one unless you intentionally share this database between bot deployments.
 
 ### Docker Deployment
 ```dockerfile

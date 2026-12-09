@@ -187,11 +187,13 @@ def main() -> None:
         while True:
             time.sleep(30)
 
+    database = None
     if getattr(config, "DATABASE_URL", ""):
         try:
             import db
             if not db.is_postgres():
                 raise RuntimeError("PostgreSQL configuration was not activated.")
+            database = db
         except Exception as exc:
             logger.critical("FATAL: Persistent PostgreSQL database is unavailable: %s", exc)
             raise
@@ -220,7 +222,12 @@ def main() -> None:
 
     # Start polling
     logger.info("Starting polling loop...")
-    app.run_polling(drop_pending_updates=False)
+    polling_lock = database.acquire_polling_lock() if database else None
+    try:
+        app.run_polling(drop_pending_updates=False)
+    finally:
+        if polling_lock is not None:
+            database.release_polling_lock(polling_lock)
 
 if __name__ == "__main__":
     main()
