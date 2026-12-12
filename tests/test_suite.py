@@ -32,8 +32,27 @@ class TestDormInspectorBot(unittest.IsolatedAsyncioTestCase):
         self.db_path = Path(self.temp_dir.name) / "test_dorm.db"
         self._orig_db_path = db.DB_PATH
         db.DB_PATH = self.db_path
+        self._orig_default_ids = (
+            config.GROUP_ID,
+            config.DEFAULT_GROUP_ID,
+            config.TOPIC_ID,
+            config.DEFAULT_TOPIC_ID,
+            config.ADMIN_ID,
+            config.DEFAULT_ADMIN_ID,
+        )
+        config.GROUP_ID = config.DEFAULT_GROUP_ID = -1002378440774
+        config.TOPIC_ID = config.DEFAULT_TOPIC_ID = 2031
+        config.ADMIN_ID = config.DEFAULT_ADMIN_ID = 6163528558
 
     def tearDown(self):
+        (
+            config.GROUP_ID,
+            config.DEFAULT_GROUP_ID,
+            config.TOPIC_ID,
+            config.DEFAULT_TOPIC_ID,
+            config.ADMIN_ID,
+            config.DEFAULT_ADMIN_ID,
+        ) = self._orig_default_ids
         db.DB_PATH = self._orig_db_path
         self.temp_dir.cleanup()
 

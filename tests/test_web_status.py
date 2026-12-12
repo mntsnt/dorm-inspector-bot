@@ -8,6 +8,7 @@ from datetime import date
 from pathlib import Path
 import sys
 import tempfile
+import time
 import unittest
 from unittest.mock import patch
 
@@ -27,14 +28,41 @@ class TestWebStatusDashboard(unittest.IsolatedAsyncioTestCase):
         self.test_db_path = Path(self.tmp_dir.name) / "test_web.db"
         self.orig_db_path = db.DB_PATH
         db.DB_PATH = self.test_db_path
+        self._orig_default_ids = (
+            config.GROUP_ID,
+            config.DEFAULT_GROUP_ID,
+            config.TOPIC_ID,
+            config.DEFAULT_TOPIC_ID,
+            config.ADMIN_ID,
+            config.DEFAULT_ADMIN_ID,
+            config.BOT_TOKEN,
+        )
+        config.GROUP_ID = config.DEFAULT_GROUP_ID = -1002378440774
+        config.TOPIC_ID = config.DEFAULT_TOPIC_ID = 2031
+        config.ADMIN_ID = config.DEFAULT_ADMIN_ID = 6163528558
+        if not config.BOT_TOKEN:
+            config.BOT_TOKEN = "test-web-status-bot-token"
         await db.init_db()
         await db.seed_default_dorm()
 
         self.transport = ASGITransport(app=web.app)
         self.client = AsyncClient(transport=self.transport, base_url="http://test")
 
+    def _auth_headers(self, user_id: int) -> dict:
+        token = web._create_dashboard_session(user_id, int(time.time()) + 3600)
+        return {"Cookie": f"{web.AUTH_COOKIE_NAME}={token}"}
+
     async def asyncTearDown(self):
         await self.client.aclose()
+        (
+            config.GROUP_ID,
+            config.DEFAULT_GROUP_ID,
+            config.TOPIC_ID,
+            config.DEFAULT_TOPIC_ID,
+            config.ADMIN_ID,
+            config.DEFAULT_ADMIN_ID,
+            config.BOT_TOKEN,
+        ) = self._orig_default_ids
         db.DB_PATH = self.orig_db_path
         self.tmp_dir.cleanup()
 
@@ -59,8 +87,11 @@ class TestWebStatusDashboard(unittest.IsolatedAsyncioTestCase):
             self.assertIn("uptime", data)
 
     async def test_system_status_api(self):
-        """GET /api/status returns live platform metrics."""
-        response = await self.client.get("/api/status")
+        """GET /api/status requires dashboard auth and returns live platform metrics."""
+        unauth_resp = await self.client.get("/api/status")
+        self.assertEqual(unauth_resp.status_code, 401)
+
+        response = await self.client.get("/api/status", headers=self._auth_headers(config.ADMIN_ID))
         self.assertEqual(response.status_code, 200)
         data = response.json()
         self.assertEqual(data["status"], "online")
@@ -70,15 +101,14 @@ class TestWebStatusDashboard(unittest.IsolatedAsyncioTestCase):
         self.assertIn("database", data)
 
     async def test_dorms_list_api(self):
-        """GET /api/dorms requires admin authorization for privacy, and returns dorms when authorized."""
-        # 1. Unauthenticated request is blocked with 403 Forbidden
+        """GET /api/dorms requires Telegram session auth, and returns authorized dorms."""
+        # 1. Unauthenticated request is blocked with 401 Unauthorized
         unauth_resp = await self.client.get("/api/dorms")
-        self.assertEqual(unauth_resp.status_code, 403)
-        self.assertIn("Public dorm listing is disabled", unauth_resp.json()["detail"])
+        self.assertEqual(unauth_resp.status_code, 401)
 
-        # 2. Authenticated with admin key returns full list
+        # 2. Authenticated with Telegram session cookie returns authorized dorms
         with patch("config.get_current_date", return_value=date(2026, 11, 24)):
-            response = await self.client.get("/api/dorms", headers={"x-admin-key": str(config.ADMIN_ID)})
+            response = await self.client.get("/api/dorms", headers=self._auth_headers(config.ADMIN_ID))
         self.assertEqual(response.status_code, 200)
         data = response.json()
         self.assertIsInstance(data, list)
@@ -92,20 +122,21 @@ class TestWebStatusDashboard(unittest.IsolatedAsyncioTestCase):
 
     async def test_dorm_detail_by_id_and_code(self):
         """GET /api/dorms/{id_or_code} and /api/dorms/code/{code} resolve correctly."""
-        # 1. By integer ID
-        res_id = await self.client.get(f"/api/dorms/{config.DEFAULT_GROUP_ID}")
+        headers = self._auth_headers(config.ADMIN_ID)
+        # 1. By integer ID (requires signed-in dorm member)
+        res_id = await self.client.get(f"/api/dorms/{config.DEFAULT_GROUP_ID}", headers=headers)
         self.assertEqual(res_id.status_code, 200)
         data_id = res_id.json()
         self.assertEqual(data_id["dorm_id"], config.DEFAULT_GROUP_ID)
         dorm_code = data_id.get("dorm_code")
         self.assertIsNotNone(dorm_code)
 
-        # 2. By string dorm code in the universal /api/dorms/{dorm_identifier} endpoint
-        res_code = await self.client.get(f"/api/dorms/{dorm_code}")
+        # 2. By string dorm code in /api/dorms/{dorm_identifier} (authenticated)
+        res_code = await self.client.get(f"/api/dorms/{dorm_code}", headers=headers)
         self.assertEqual(res_code.status_code, 200)
         self.assertEqual(res_code.json()["dorm_id"], config.DEFAULT_GROUP_ID)
 
-        # 3. By explicit code endpoint /api/dorms/code/{code}
+        # 3. By explicit secret-code endpoint /api/dorms/code/{code}
         res_explicit = await self.client.get(f"/api/dorms/code/{dorm_code}")
         self.assertEqual(res_explicit.status_code, 200)
         self.assertEqual(res_explicit.json()["dorm_id"], config.DEFAULT_GROUP_ID)
@@ -159,23 +190,25 @@ class TestWebStatusDashboard(unittest.IsolatedAsyncioTestCase):
 
     async def test_dorm_sub_routes(self):
         """GET /api/dorms/{id_or_code}/schedule, fines, and leaderboard."""
-        code_res = await self.client.get(f"/api/dorms/{config.DEFAULT_GROUP_ID}")
+        headers = self._auth_headers(config.ADMIN_ID)
+        code_res = await self.client.get(f"/api/dorms/{config.DEFAULT_GROUP_ID}", headers=headers)
+        self.assertEqual(code_res.status_code, 200)
         dorm_code = code_res.json()["dorm_code"]
 
         for identifier in (str(config.DEFAULT_GROUP_ID), dorm_code):
             # Schedule
-            sched_res = await self.client.get(f"/api/dorms/{identifier}/schedule")
+            sched_res = await self.client.get(f"/api/dorms/{identifier}/schedule", headers=headers)
             self.assertEqual(sched_res.status_code, 200)
             self.assertIsInstance(sched_res.json(), list)
             self.assertGreaterEqual(len(sched_res.json()), 1)
 
             # Fines
-            fines_res = await self.client.get(f"/api/dorms/{identifier}/fines")
+            fines_res = await self.client.get(f"/api/dorms/{identifier}/fines", headers=headers)
             self.assertEqual(fines_res.status_code, 200)
             self.assertIsInstance(fines_res.json(), list)
 
             # Leaderboard
-            lead_res = await self.client.get(f"/api/dorms/{identifier}/leaderboard")
+            lead_res = await self.client.get(f"/api/dorms/{identifier}/leaderboard", headers=headers)
             self.assertEqual(lead_res.status_code, 200)
             self.assertIsInstance(lead_res.json(), list)
 
@@ -189,7 +222,10 @@ class TestWebStatusDashboard(unittest.IsolatedAsyncioTestCase):
     async def test_dorm_detail_api(self):
         """GET /api/dorms/{dorm_id} returns detailed schedule, leaderboard, and fines."""
         with patch("config.get_current_date", return_value=date(2026, 11, 24)):
-            response = await self.client.get(f"/api/dorms/{config.DEFAULT_GROUP_ID}")
+            response = await self.client.get(
+                f"/api/dorms/{config.DEFAULT_GROUP_ID}",
+                headers=self._auth_headers(config.ADMIN_ID),
+            )
         self.assertEqual(response.status_code, 200)
         data = response.json()
 
@@ -209,7 +245,8 @@ class TestWebStatusDashboard(unittest.IsolatedAsyncioTestCase):
 
     async def test_default_dorm_api(self):
         """GET /api/dorms/default returns the active default dorm and subroutes."""
-        res = await self.client.get("/api/dorms/default")
+        headers = self._auth_headers(config.ADMIN_ID)
+        res = await self.client.get("/api/dorms/default", headers=headers)
         self.assertEqual(res.status_code, 200)
         data = res.json()
         self.assertEqual(data["dorm_id"], config.DEFAULT_GROUP_ID)
@@ -217,15 +254,15 @@ class TestWebStatusDashboard(unittest.IsolatedAsyncioTestCase):
         self.assertIn("current_week", data)
 
         # Sub-routes for default dorm
-        sched = await self.client.get("/api/dorms/default/schedule")
+        sched = await self.client.get("/api/dorms/default/schedule", headers=headers)
         self.assertEqual(sched.status_code, 200)
         self.assertIsInstance(sched.json(), list)
 
-        fines = await self.client.get("/api/dorms/default/fines")
+        fines = await self.client.get("/api/dorms/default/fines", headers=headers)
         self.assertEqual(fines.status_code, 200)
         self.assertIsInstance(fines.json(), list)
 
-        lead = await self.client.get("/api/dorms/default/leaderboard")
+        lead = await self.client.get("/api/dorms/default/leaderboard", headers=headers)
         self.assertEqual(lead.status_code, 200)
         self.assertIsInstance(lead.json(), list)
 
@@ -249,6 +286,7 @@ class TestWebStatusDashboard(unittest.IsolatedAsyncioTestCase):
         from scheduler import get_dorm_week_info
         with patch("config.get_current_date", return_value=date(2026, 11, 24)):
             week_info = get_dorm_week_info(d, pairs, m_map)
+            await db.ensure_active_week(d, pairs, members, week_info)
 
             # Mark week photo submitted and approved
             await db.submit_photo(week_info.week_start, "photo_xyz123", week_info.cleaner1_id, dorm_id=dorm_id)
@@ -261,7 +299,10 @@ class TestWebStatusDashboard(unittest.IsolatedAsyncioTestCase):
                 review_text="Sparkling clean! 5-star hotel standard."
             )
 
-            res = await self.client.get("/api/dorms/default")
+            res = await self.client.get(
+                "/api/dorms/default",
+                headers=self._auth_headers(config.ADMIN_ID),
+            )
         self.assertEqual(res.status_code, 200)
         data = res.json()
         cur = data["current_week"]
@@ -335,6 +376,7 @@ class TestWebStatusDashboard(unittest.IsolatedAsyncioTestCase):
 
     async def test_public_bot_status_page_and_api_exclude_private_data(self):
         """GET /status, /bot-status, and /api/bot-status show non-private bot/dorm/AI/member metrics."""
+        baseline = (await self.client.get("/api/bot-status")).json()["counts"]
         active_dorm_id = -100999888776
         secret_dorm_id = -100999888777
         secret_key = "AIzaSecretDormKey987654321"
@@ -394,11 +436,11 @@ class TestWebStatusDashboard(unittest.IsolatedAsyncioTestCase):
         self.assertTrue(payload["ai"]["configured"])
         self.assertFalse(payload["ai"]["server_ai_set"])
         self.assertEqual(payload["ai"]["dorm_ai_count"], 1)
-        self.assertEqual(payload["counts"]["registered_dorms"], 2)
-        self.assertEqual(payload["counts"]["active_dorms"], 1)
-        self.assertEqual(payload["counts"]["setup_dorms"], 1)
-        self.assertEqual(payload["counts"]["members"], 3)
-        self.assertEqual(payload["counts"]["connected_members"], 1)
+        self.assertEqual(payload["counts"]["registered_dorms"], baseline["registered_dorms"] + 2)
+        self.assertEqual(payload["counts"]["active_dorms"], baseline["active_dorms"] + 1)
+        self.assertEqual(payload["counts"]["setup_dorms"], baseline["setup_dorms"] + 1)
+        self.assertEqual(payload["counts"]["members"], baseline["members"] + 3)
+        self.assertEqual(payload["counts"]["connected_members"], baseline["connected_members"] + 1)
 
         # Remove dorm AI key -> AI configured becomes False when env providers also empty
         await db.set_dorm_ai_key(secret_dorm_id, None)

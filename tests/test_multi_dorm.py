@@ -32,9 +32,28 @@ class TestMultiDormPlatform(unittest.IsolatedAsyncioTestCase):
         self.test_db_path = Path(self.tmp_dir.name) / "test_dorm.db"
         self.orig_db_path = db.DB_PATH
         db.DB_PATH = self.test_db_path
+        self._orig_default_ids = (
+            config.GROUP_ID,
+            config.DEFAULT_GROUP_ID,
+            config.TOPIC_ID,
+            config.DEFAULT_TOPIC_ID,
+            config.ADMIN_ID,
+            config.DEFAULT_ADMIN_ID,
+        )
+        config.GROUP_ID = config.DEFAULT_GROUP_ID = -1002378440774
+        config.TOPIC_ID = config.DEFAULT_TOPIC_ID = 2031
+        config.ADMIN_ID = config.DEFAULT_ADMIN_ID = 6163528558
         await db.init_db()
 
     async def asyncTearDown(self):
+        (
+            config.GROUP_ID,
+            config.DEFAULT_GROUP_ID,
+            config.TOPIC_ID,
+            config.DEFAULT_TOPIC_ID,
+            config.ADMIN_ID,
+            config.DEFAULT_ADMIN_ID,
+        ) = self._orig_default_ids
         db.DB_PATH = self.orig_db_path
         self.tmp_dir.cleanup()
 
