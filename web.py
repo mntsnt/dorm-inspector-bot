@@ -61,7 +61,7 @@ app = FastAPI(
 async def prevent_stale_dashboard_cache(request: Request, call_next):
     """Ensure API endpoints and dashboard HTML are never cached by browsers or proxies."""
     response = await call_next(request)
-    if request.url.path.startswith("/api/") or request.url.path in ("/", "/dashboard"):
+    if request.url.path.startswith("/api/") or request.url.path in ("/", "/dashboard", "/status", "/bot-status"):
         if "cache-control" not in response.headers:
             response.headers["Cache-Control"] = "no-store, no-cache, must-revalidate, max-age=0"
             response.headers["Pragma"] = "no-cache"
@@ -242,6 +242,42 @@ async def health_check() -> Dict[str, Any]:
         "uptime": format_uptime(get_uptime_seconds()),
         "uptime_seconds": get_uptime_seconds(),
         "timestamp": datetime.now(timezone.utc).isoformat()
+    }
+
+@app.get("/api/bot-status", response_class=JSONResponse)
+async def get_public_bot_status() -> Dict[str, Any]:
+    """Simple public bot telemetry with strictly non-private aggregate counts."""
+    from services.ai_service import get_available_ai_providers
+
+    stats = await db.get_public_bot_stats()
+    server_ai_set = len(get_available_ai_providers(allow_env_fallback=True)) > 0
+    dorm_ai_count = stats["dorms_with_ai"]
+    ai_configured = server_ai_set or dorm_ai_count > 0
+
+    return {
+        "status": "online",
+        "service": "Dorm Inspector Bot",
+        "version": "2.0.0",
+        "uptime": format_uptime(get_uptime_seconds()),
+        "uptime_seconds": get_uptime_seconds(),
+        "current_date": config.get_current_date().strftime("%A, %b %d, %Y"),
+        "timezone": str(config.TIMEZONE),
+        "database": {
+            "engine": "PostgreSQL" if db.is_postgres() else "SQLite",
+            "status": "connected"
+        },
+        "ai": {
+            "configured": ai_configured,
+            "server_ai_set": server_ai_set,
+            "dorm_ai_count": dorm_ai_count
+        },
+        "counts": {
+            "registered_dorms": stats["registered_dorms"],
+            "active_dorms": stats["active_dorms"],
+            "setup_dorms": stats["setup_dorms"],
+            "members": stats["total_members"],
+            "connected_members": stats["connected_members"]
+        }
     }
 
 @app.get("/api/status", response_class=JSONResponse)
@@ -941,6 +977,9 @@ DASHBOARD_HTML = """<!DOCTYPE html>
           <p class="text-[11px] font-mono text-white/40 leading-normal">
             Need your dorm code? Ask in your dorm Telegram group or type <span class="text-white/80 bg-white/10 px-1 py-0.5 rounded font-bold">/code</span> in the chat.
           </p>
+          <a href="/status" class="inline-block mt-2 text-[11px] font-mono text-white/60 hover:text-white underline underline-offset-4">
+            View Simple Bot Status →
+          </a>
         </div>
       </div>
     </div>
@@ -2032,6 +2071,234 @@ DASHBOARD_HTML = """<!DOCTYPE html>
 </body>
 </html>
 """
+
+PUBLIC_STATUS_HTML = """<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <title>Dorm Inspector Bot • Status</title>
+  <style>
+    * { box-sizing: border-box; }
+    body {
+      margin: 0;
+      min-height: 100vh;
+      background: #050505;
+      color: #f5f5f5;
+      font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
+      display: flex;
+      align-items: center;
+      justify-content: center;
+      padding: 24px 16px;
+    }
+    .wrap {
+      width: 100%;
+      max-width: 680px;
+    }
+    .header {
+      display: flex;
+      flex-wrap: wrap;
+      align-items: center;
+      justify-content: space-between;
+      gap: 12px;
+      margin-bottom: 18px;
+    }
+    .title {
+      font-size: 20px;
+      font-weight: 700;
+      margin: 0;
+      letter-spacing: -0.01em;
+    }
+    .sub {
+      margin: 4px 0 0;
+      font-size: 13px;
+      color: #9ca3af;
+    }
+    .actions {
+      display: flex;
+      align-items: center;
+      gap: 8px;
+    }
+    .pill {
+      display: inline-flex;
+      align-items: center;
+      gap: 7px;
+      padding: 6px 11px;
+      border-radius: 999px;
+      border: 1px solid rgba(34, 197, 94, 0.35);
+      background: rgba(34, 197, 94, 0.12);
+      color: #4ade80;
+      font-size: 12px;
+      font-weight: 600;
+      text-transform: uppercase;
+    }
+    .dot {
+      width: 8px;
+      height: 8px;
+      border-radius: 50%;
+      background: #4ade80;
+    }
+    .btn {
+      background: #141414;
+      color: #e5e5e5;
+      border: 1px solid rgba(255, 255, 255, 0.18);
+      border-radius: 8px;
+      padding: 6px 12px;
+      font-size: 12px;
+      cursor: pointer;
+    }
+    .btn:hover { border-color: rgba(255, 255, 255, 0.4); }
+    .grid {
+      display: grid;
+      grid-template-columns: repeat(auto-fit, minmax(220px, 1fr));
+      gap: 12px;
+    }
+    .card {
+      background: #0e0e0e;
+      border: 1px solid rgba(255, 255, 255, 0.14);
+      border-radius: 12px;
+      padding: 16px 18px;
+    }
+    .label {
+      font-size: 11px;
+      text-transform: uppercase;
+      letter-spacing: 0.08em;
+      color: #9ca3af;
+      margin-bottom: 8px;
+    }
+    .value {
+      font-size: 26px;
+      font-weight: 700;
+      line-height: 1.15;
+    }
+    .meta {
+      margin-top: 8px;
+      font-size: 12px;
+      color: #a3a3a3;
+      line-height: 1.45;
+    }
+    .badge-ok { color: #4ade80; }
+    .badge-off { color: #f87171; }
+    .footer {
+      margin-top: 16px;
+      display: flex;
+      flex-wrap: wrap;
+      justify-content: space-between;
+      gap: 8px;
+      font-size: 12px;
+      color: #737373;
+    }
+    a {
+      color: #d4d4d4;
+      text-decoration: none;
+    }
+    a:hover { text-decoration: underline; }
+  </style>
+</head>
+<body>
+  <main class="wrap">
+    <div class="header">
+      <div>
+        <h1 class="title">Dorm Inspector Bot Status</h1>
+        <p class="sub" id="status-date">Public overview — no private dorm data shown</p>
+      </div>
+      <div class="actions">
+        <span class="pill"><span class="dot"></span><span id="bot-state">ONLINE</span></span>
+        <button class="btn" onclick="loadBotStatus()">Refresh</button>
+      </div>
+    </div>
+
+    <div class="grid">
+      <section class="card">
+        <div class="label">Bot &amp; Database</div>
+        <div class="value" id="bot-uptime">--</div>
+        <div class="meta" id="db-meta">Database: --</div>
+      </section>
+
+      <section class="card">
+        <div class="label">Registered Dorms</div>
+        <div class="value" id="dorms-count">--</div>
+        <div class="meta" id="dorms-meta">-- active · -- in setup</div>
+      </section>
+
+      <section class="card">
+        <div class="label">Members</div>
+        <div class="value" id="members-count">--</div>
+        <div class="meta" id="members-meta">-- connected via DM</div>
+      </section>
+
+      <section class="card">
+        <div class="label">AI Assistant</div>
+        <div class="value" id="ai-state">--</div>
+        <div class="meta" id="ai-meta">--</div>
+      </section>
+    </div>
+
+    <div class="footer">
+      <span id="last-updated">Updating...</span>
+      <a href="/">← Open Dorm Portal</a>
+    </div>
+  </main>
+
+  <script>
+    async function loadBotStatus() {
+      try {
+        const res = await fetch('/api/bot-status', { cache: 'no-store' });
+        if (!res.ok) throw new Error('Status unavailable');
+        const data = await res.json();
+
+        document.getElementById('bot-state').innerText = (data.status || 'online').toUpperCase();
+        document.getElementById('bot-uptime').innerText = data.uptime || '--';
+        document.getElementById('status-date').innerText = data.current_date
+          ? `${data.current_date} · Public non-private overview`
+          : 'Public overview';
+
+        const db = data.database || {};
+        document.getElementById('db-meta').innerText = `${db.engine || 'Database'}: ${db.status || 'connected'}`;
+
+        const counts = data.counts || {};
+        document.getElementById('dorms-count').innerText = counts.registered_dorms ?? 0;
+        document.getElementById('dorms-meta').innerText =
+          `${counts.active_dorms ?? 0} active · ${counts.setup_dorms ?? 0} in setup`;
+
+        document.getElementById('members-count').innerText = counts.members ?? 0;
+        document.getElementById('members-meta').innerText =
+          `${counts.connected_members ?? 0} connected via bot DM`;
+
+        const ai = data.ai || {};
+        const aiEl = document.getElementById('ai-state');
+        if (ai.configured) {
+          aiEl.innerText = 'SET';
+          aiEl.className = 'value badge-ok';
+        } else {
+          aiEl.innerText = 'NOT SET';
+          aiEl.className = 'value badge-off';
+        }
+        const serverPart = ai.server_ai_set ? 'Server AI: Set' : 'Server AI: Not set';
+        const dormCount = ai.dorm_ai_count ?? 0;
+        document.getElementById('ai-meta').innerText =
+          `${serverPart} · Dorm AI keys: ${dormCount}`;
+
+        document.getElementById('last-updated').innerText =
+          `Last checked: ${new Date().toLocaleTimeString()}`;
+      } catch (err) {
+        document.getElementById('bot-state').innerText = 'OFFLINE';
+        document.getElementById('last-updated').innerText = 'Could not reach bot status endpoint.';
+      }
+    }
+
+    loadBotStatus();
+    setInterval(loadBotStatus, 15000);
+  </script>
+</body>
+</html>
+"""
+
+@app.get("/status", response_class=HTMLResponse)
+@app.get("/bot-status", response_class=HTMLResponse)
+async def serve_bot_status_page() -> str:
+    """Serve a simple, non-private public bot status page."""
+    return PUBLIC_STATUS_HTML
 
 @app.get("/dashboard", response_class=HTMLResponse)
 @app.get("/", response_class=HTMLResponse)

@@ -754,6 +754,42 @@ def _get_all_active_dorms_sync() -> List[Dict[str, Any]]:
 async def get_all_active_dorms() -> List[Dict[str, Any]]:
     return await asyncio.to_thread(_get_all_active_dorms_sync)
 
+def _get_public_bot_stats_sync() -> Dict[str, Any]:
+    """Return strictly non-private aggregate counts across registered dorms and members."""
+    with _get_connection() as conn:
+        cursor = conn.cursor()
+        cursor.execute("""
+            SELECT
+                COUNT(*) AS registered_dorms,
+                COALESCE(SUM(CASE WHEN status = 'active' THEN 1 ELSE 0 END), 0) AS active_dorms,
+                COALESCE(SUM(CASE WHEN status = 'setup' THEN 1 ELSE 0 END), 0) AS setup_dorms,
+                COALESCE(SUM(CASE WHEN ai_api_key IS NOT NULL AND TRIM(ai_api_key) != '' THEN 1 ELSE 0 END), 0) AS dorms_with_ai
+            FROM dorms;
+        """)
+        d_row = cursor.fetchone()
+        cursor.execute("SELECT COUNT(*) AS total_members FROM dorm_members;")
+        m_row = cursor.fetchone()
+        cursor.execute("""
+            SELECT COUNT(*) AS connected_members
+            FROM dorm_members dm
+            JOIN users u ON dm.user_id = u.user_id
+            WHERE u.chat_id IS NOT NULL;
+        """)
+        c_row = cursor.fetchone()
+
+    return {
+        "registered_dorms": int(d_row["registered_dorms"] or 0) if d_row else 0,
+        "active_dorms": int(d_row["active_dorms"] or 0) if d_row else 0,
+        "setup_dorms": int(d_row["setup_dorms"] or 0) if d_row else 0,
+        "dorms_with_ai": int(d_row["dorms_with_ai"] or 0) if d_row else 0,
+        "total_members": int(m_row["total_members"] or 0) if m_row else 0,
+        "connected_members": int(c_row["connected_members"] or 0) if c_row else 0,
+    }
+
+async def get_public_bot_stats() -> Dict[str, Any]:
+    """Return aggregate bot statistics with no dorm-identifying or personal data."""
+    return await asyncio.to_thread(_get_public_bot_stats_sync)
+
 def _update_dorm_status_sync(dorm_id: int, status: str) -> None:
     with _get_connection() as conn:
         conn.execute("UPDATE dorms SET status = ?, updated_at = CURRENT_TIMESTAMP WHERE dorm_id = ?", (status, dorm_id))

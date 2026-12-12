@@ -333,5 +333,79 @@ class TestWebStatusDashboard(unittest.IsolatedAsyncioTestCase):
         self.assertIn("subscribeDormEvents", html_resp.text)
         self.assertIn("EventSource", html_resp.text)
 
+    async def test_public_bot_status_page_and_api_exclude_private_data(self):
+        """GET /status, /bot-status, and /api/bot-status show non-private bot/dorm/AI/member metrics."""
+        active_dorm_id = -100999888776
+        secret_dorm_id = -100999888777
+        secret_key = "AIzaSecretDormKey987654321"
+        await db.create_or_update_dorm(
+            dorm_id=active_dorm_id,
+            admin_id=990010,
+            dorm_name="Private Active Dorm",
+            start_date="2026-12-07",
+            status="active",
+            dorm_code="DORM-ACTV-1111"
+        )
+        await db.add_dorm_member(active_dorm_id, 990010, "ActiveStudentOne", chat_id=990010, is_admin=1)
+        await db.add_dorm_member(active_dorm_id, 990011, "ActiveStudentTwo")
+
+        await db.create_or_update_dorm(
+            dorm_id=secret_dorm_id,
+            admin_id=990001,
+            dorm_name="Super Private Dorm Name",
+            start_date="2026-12-14",
+            status="setup",
+            dorm_code="DORM-PRIV-9999"
+        )
+        await db.add_dorm_member(secret_dorm_id, 990001, "SecretStudentName", is_admin=1)
+        await db.set_dorm_ai_key(secret_dorm_id, secret_key)
+
+        for page_path in ("/status", "/bot-status"):
+            page_resp = await self.client.get(page_path)
+            self.assertEqual(page_resp.status_code, 200)
+            self.assertIn("text/html", page_resp.headers.get("content-type", ""))
+            self.assertIn("no-store", page_resp.headers.get("cache-control", ""))
+            self.assertIn("Dorm Inspector Bot Status", page_resp.text)
+            self.assertIn("/api/bot-status", page_resp.text)
+            self.assertNotIn("Private Active Dorm", page_resp.text)
+            self.assertNotIn("Super Private Dorm Name", page_resp.text)
+            self.assertNotIn("SecretStudentName", page_resp.text)
+            self.assertNotIn(secret_key, page_resp.text)
+
+        # Verify /api/bot-status when server AI is unset (dorm AI key is set)
+        with patch("services.ai_service.get_available_ai_providers", return_value=[]):
+            api_resp = await self.client.get("/api/bot-status")
+        self.assertEqual(api_resp.status_code, 200)
+        self.assertIn("no-store", api_resp.headers.get("cache-control", ""))
+        body = api_resp.text
+        self.assertNotIn("Private Active Dorm", body)
+        self.assertNotIn("Super Private Dorm Name", body)
+        self.assertNotIn("DORM-ACTV-1111", body)
+        self.assertNotIn("DORM-PRIV-9999", body)
+        self.assertNotIn("ActiveStudentOne", body)
+        self.assertNotIn("SecretStudentName", body)
+        self.assertNotIn(secret_key, body)
+        self.assertNotIn("990001", body)
+        self.assertNotIn("990010", body)
+
+        payload = api_resp.json()
+        self.assertEqual(payload["status"], "online")
+        self.assertEqual(payload["database"]["status"], "connected")
+        self.assertTrue(payload["ai"]["configured"])
+        self.assertFalse(payload["ai"]["server_ai_set"])
+        self.assertEqual(payload["ai"]["dorm_ai_count"], 1)
+        self.assertEqual(payload["counts"]["registered_dorms"], 2)
+        self.assertEqual(payload["counts"]["active_dorms"], 1)
+        self.assertEqual(payload["counts"]["setup_dorms"], 1)
+        self.assertEqual(payload["counts"]["members"], 3)
+        self.assertEqual(payload["counts"]["connected_members"], 1)
+
+        # Remove dorm AI key -> AI configured becomes False when env providers also empty
+        await db.set_dorm_ai_key(secret_dorm_id, None)
+        with patch("services.ai_service.get_available_ai_providers", return_value=[]):
+            api_resp2 = await self.client.get("/api/bot-status")
+        self.assertFalse(api_resp2.json()["ai"]["configured"])
+        self.assertEqual(api_resp2.json()["ai"]["dorm_ai_count"], 0)
+
 if __name__ == "__main__":
     unittest.main()
