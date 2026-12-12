@@ -449,5 +449,133 @@ class TestWebStatusDashboard(unittest.IsolatedAsyncioTestCase):
         self.assertFalse(api_resp2.json()["ai"]["configured"])
         self.assertEqual(api_resp2.json()["ai"]["dorm_ai_count"], 0)
 
+    async def test_admin_console_auth_and_platform_overview(self):
+        """GET /admin and /api/admin/* enforce platform-admin auth and return complete dorm/user telemetry."""
+        new_dorm_id = -100777666555
+        secret_ai_key = "AIzaAdminOverviewHiddenKey123"
+        await db.create_or_update_dorm(
+            dorm_id=new_dorm_id,
+            admin_id=555001,
+            dorm_name="Abay Block 9",
+            start_date="2026-12-14",
+            status="setup",
+            dorm_code="DORM-ABAY-2026",
+        )
+        await db.add_dorm_member(new_dorm_id, 555001, "AbayAdmin", chat_id=555001, username="abay_admin", is_admin=1)
+        await db.add_dorm_member(new_dorm_id, 555002, "AbayMember", username="abay_member")
+        await db.upsert_user(user_id=555099, name="SoloStarter", chat_id=555099, username="solo_starter")
+        await db.set_dorm_ai_key(new_dorm_id, secret_ai_key)
+
+        # 1. HTML shell loads with no-store headers and no pre-rendered private data
+        admin_page = await self.client.get("/admin")
+        self.assertEqual(admin_page.status_code, 200)
+        self.assertIn("text/html", admin_page.headers.get("content-type", ""))
+        self.assertIn("no-store", admin_page.headers.get("cache-control", ""))
+        self.assertIn("Dorm Inspector · Admin Console", admin_page.text)
+        self.assertNotIn("Abay Block 9", admin_page.text)
+        self.assertNotIn("SoloStarter", admin_page.text)
+        self.assertNotIn(secret_ai_key, admin_page.text)
+
+        # 2. Unauthenticated overview request -> 401; session probe -> unauthenticated
+        session_unauth = await self.client.get("/api/admin/session")
+        self.assertEqual(session_unauth.status_code, 200)
+        self.assertFalse(session_unauth.json()["authenticated"])
+        self.assertFalse(session_unauth.json()["is_admin"])
+
+        unauth_overview = await self.client.get("/api/admin/overview")
+        self.assertEqual(unauth_overview.status_code, 401)
+
+        # 3. Authenticated non-admin Telegram user -> 403 Forbidden
+        non_admin_overview = await self.client.get(
+            "/api/admin/overview",
+            headers=self._auth_headers(555001),
+        )
+        self.assertEqual(non_admin_overview.status_code, 403)
+
+        # 4. Fails closed if ADMIN_ID is unset (0), even when signed in as default admin ID
+        with patch.object(config, "ADMIN_ID", 0):
+            unset_admin_resp = await self.client.get(
+                "/api/admin/overview",
+                headers=self._auth_headers(6163528558),
+            )
+            self.assertEqual(unset_admin_resp.status_code, 403)
+
+        # 5. Platform admin signed in via Telegram ADMIN_ID -> 200 with dorms, memberships, standalone DM users
+        admin_overview = await self.client.get(
+            "/api/admin/overview",
+            headers=self._auth_headers(config.ADMIN_ID),
+        )
+        self.assertEqual(admin_overview.status_code, 200)
+        self.assertNotIn(secret_ai_key, admin_overview.text)
+        data = admin_overview.json()
+        self.assertGreaterEqual(data["summary"]["total_dorms"], 2)
+        self.assertGreaterEqual(data["summary"]["new_dorms_7d"], 1)
+        self.assertEqual(data["summary"]["dm_only_users"], 1)
+
+        abay = next((d for d in data["dorms"] if d["dorm_id"] == new_dorm_id), None)
+        self.assertIsNotNone(abay)
+        self.assertEqual(abay["dorm_name"], "Abay Block 9")
+        self.assertEqual(abay["status"], "setup")
+        self.assertTrue(abay["is_new"])
+        self.assertTrue(abay["has_ai_key"])
+        self.assertEqual(abay["member_count"], 2)
+        self.assertEqual(abay["connected_members"], 1)
+        self.assertEqual(abay["admin_name"], "AbayAdmin")
+        self.assertEqual(abay["admin_username"], "abay_admin")
+
+        standalone_ids = [u["user_id"] for u in data["standalone_users"]]
+        self.assertIn(555099, standalone_ids)
+
+        # 6. Optional WEB_ADMIN_KEY login disabled -> 503; enabled -> enforces same-origin & secret check
+        with patch.object(config, "WEB_ADMIN_KEY", ""):
+            disabled_login = await self.client.post(
+                "/api/admin/login",
+                headers={"Origin": "http://test"},
+                json={"access_key": "anything"},
+            )
+            self.assertEqual(disabled_login.status_code, 503)
+
+        with patch.object(config, "WEB_ADMIN_KEY", "SecretAdminPass123"):
+            cross_origin = await self.client.post(
+                "/api/admin/login",
+                headers={"Origin": "https://evil.example"},
+                json={"access_key": "SecretAdminPass123"},
+            )
+            self.assertEqual(cross_origin.status_code, 403)
+
+            bad_key = await self.client.post(
+                "/api/admin/login",
+                headers={"Origin": "http://test"},
+                json={"access_key": "wrong-key"},
+            )
+            self.assertEqual(bad_key.status_code, 401)
+
+            good_login = await self.client.post(
+                "/api/admin/login",
+                headers={"Origin": "http://test"},
+                json={"access_key": "SecretAdminPass123"},
+            )
+            self.assertEqual(good_login.status_code, 200)
+            cookie_val = good_login.cookies.get(web.ADMIN_AUTH_COOKIE_NAME)
+            self.assertTrue(cookie_val)
+
+            key_overview = await self.client.get(
+                "/api/admin/overview",
+                headers={"Cookie": f"{web.ADMIN_AUTH_COOKIE_NAME}={cookie_val}"},
+            )
+            self.assertEqual(key_overview.status_code, 200)
+            self.assertEqual(key_overview.json()["auth"]["method"], "admin_key")
+
+            logout_res = await self.client.post(
+                "/api/admin/logout",
+                headers={
+                    "Origin": "http://test",
+                    "Cookie": f"{web.ADMIN_AUTH_COOKIE_NAME}={cookie_val}",
+                },
+                json={},
+            )
+            self.assertEqual(logout_res.status_code, 200)
+            self.assertFalse(logout_res.json()["is_admin"])
+
 if __name__ == "__main__":
     unittest.main()

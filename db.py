@@ -6,7 +6,7 @@ Provides 100% persistence across restarts, ACID transactions, and idempotency.
 """
 
 import asyncio
-from datetime import date, datetime, timedelta
+from datetime import date, datetime, timedelta, timezone
 import logging
 import os
 from pathlib import Path
@@ -789,6 +789,254 @@ def _get_public_bot_stats_sync() -> Dict[str, Any]:
 async def get_public_bot_stats() -> Dict[str, Any]:
     """Return aggregate bot statistics with no dorm-identifying or personal data."""
     return await asyncio.to_thread(_get_public_bot_stats_sync)
+
+def _is_recent_timestamp(ts_value: Any, now_utc: datetime, days: int = 7) -> bool:
+    """Return True when an ISO/SQL timestamp string falls within the last `days` days."""
+    if not ts_value:
+        return False
+    raw = str(ts_value).strip()
+    if raw.endswith("Z"):
+        raw = raw[:-1] + "+00:00"
+    try:
+        parsed = datetime.fromisoformat(raw)
+    except ValueError:
+        return False
+    if parsed.tzinfo is None:
+        parsed = parsed.replace(tzinfo=timezone.utc)
+    else:
+        parsed = parsed.astimezone(timezone.utc)
+    delta_seconds = (now_utc - parsed).total_seconds()
+    return 0 <= delta_seconds <= days * 86400
+
+def _get_admin_overview_sync() -> Dict[str, Any]:
+    """Return full platform inventory of dorms, users, fines, and recent weeks for bot admin use only."""
+    now_utc = datetime.now(timezone.utc)
+    with _get_connection() as conn:
+        cursor = conn.cursor()
+        cursor.execute("""
+            SELECT dorm_id, topic_id, admin_id, dorm_name, fine_amount, start_date,
+                   status, dorm_code, cleaners_per_week, expected_members,
+                   CASE WHEN ai_api_key IS NOT NULL AND TRIM(ai_api_key) != '' THEN 1 ELSE 0 END AS has_ai_key,
+                   created_at, updated_at
+            FROM dorms
+            ORDER BY COALESCE(created_at, updated_at) DESC, dorm_id DESC;
+        """)
+        dorm_rows = [dict(r) for r in cursor.fetchall()]
+
+        cursor.execute("""
+            SELECT dm.dorm_id, dm.user_id, dm.name, dm.is_admin, dm.pair_number,
+                   dm.tsidat_balance, dm.joined_at,
+                   COALESCE(NULLIF(TRIM(dm.username), ''), u.username, '') AS username,
+                   COALESCE(dm.chat_id, u.chat_id) AS dm_chat_id,
+                   d.dorm_name, d.dorm_code, d.status AS dorm_status
+            FROM dorm_members dm
+            LEFT JOIN dorms d ON dm.dorm_id = d.dorm_id
+            LEFT JOIN users u ON dm.user_id = u.user_id
+            ORDER BY dm.joined_at DESC, dm.user_id DESC;
+        """)
+        member_rows = [dict(r) for r in cursor.fetchall()]
+
+        cursor.execute("""
+            SELECT user_id, name, chat_id, username, updated_at
+            FROM users
+            ORDER BY updated_at DESC, user_id DESC;
+        """)
+        user_rows = [dict(r) for r in cursor.fetchall()]
+
+        cursor.execute("""
+            SELECT dorm_id, status, COUNT(*) AS cnt, COALESCE(SUM(amount), 0) AS total_amount
+            FROM fines
+            GROUP BY dorm_id, status;
+        """)
+        fine_rows = [dict(r) for r in cursor.fetchall()]
+
+        cursor.execute("""
+            SELECT dorm_id, week_start, week_number, photo_status, final_status
+            FROM weeks
+            ORDER BY week_start DESC;
+        """)
+        week_rows = [dict(r) for r in cursor.fetchall()]
+
+    users_by_id = {u["user_id"]: u for u in user_rows}
+    member_count_by_dorm: Dict[int, int] = {}
+    connected_by_dorm: Dict[int, int] = {}
+    members_by_dorm_user: Dict[Tuple[int, int], Dict[str, Any]] = {}
+    dorm_member_user_ids: Set[int] = set()
+    memberships: List[Dict[str, Any]] = []
+
+    for m in member_rows:
+        d_id = int(m["dorm_id"])
+        u_id = int(m["user_id"])
+        dm_connected = m.get("dm_chat_id") is not None
+        dorm_member_user_ids.add(u_id)
+        member_count_by_dorm[d_id] = member_count_by_dorm.get(d_id, 0) + 1
+        if dm_connected:
+            connected_by_dorm[d_id] = connected_by_dorm.get(d_id, 0) + 1
+        members_by_dorm_user[(d_id, u_id)] = m
+        memberships.append({
+            "dorm_id": d_id,
+            "dorm_name": m.get("dorm_name") or f"Dorm {d_id}",
+            "dorm_code": m.get("dorm_code") or "",
+            "dorm_status": m.get("dorm_status") or "",
+            "user_id": u_id,
+            "name": m.get("name") or f"User {u_id}",
+            "username": (m.get("username") or "").lstrip("@"),
+            "is_admin": bool(m.get("is_admin")),
+            "pair_number": m.get("pair_number"),
+            "tsidat_balance": int(m.get("tsidat_balance") or 0),
+            "dm_connected": dm_connected,
+            "joined_at": m.get("joined_at"),
+            "is_new": _is_recent_timestamp(m.get("joined_at"), now_utc, days=7),
+        })
+
+    standalone_users: List[Dict[str, Any]] = []
+    for u in user_rows:
+        u_id = int(u["user_id"])
+        if u_id not in dorm_member_user_ids:
+            standalone_users.append({
+                "user_id": u_id,
+                "name": u.get("name") or f"User {u_id}",
+                "username": (u.get("username") or "").lstrip("@"),
+                "dm_connected": u.get("chat_id") is not None,
+                "updated_at": u.get("updated_at"),
+                "is_new": _is_recent_timestamp(u.get("updated_at"), now_utc, days=7),
+            })
+
+    fines_by_dorm: Dict[int, Dict[str, int]] = {}
+    total_unpaid_etb = 0
+    total_paid_etb = 0
+    for f in fine_rows:
+        d_id = int(f.get("dorm_id") or 0)
+        entry = fines_by_dorm.setdefault(d_id, {"unpaid_etb": 0, "unpaid_count": 0, "paid_etb": 0})
+        amount = int(f.get("total_amount") or 0)
+        cnt = int(f.get("cnt") or 0)
+        if f.get("status") == "unpaid":
+            entry["unpaid_etb"] += amount
+            entry["unpaid_count"] += cnt
+            total_unpaid_etb += amount
+        elif f.get("status") == "paid":
+            entry["paid_etb"] += amount
+            total_paid_etb += amount
+
+    weeks_by_dorm: Dict[int, Dict[str, Any]] = {}
+    completed_weeks_total = 0
+    pending_reviews_total = 0
+    for w in week_rows:
+        d_id = int(w.get("dorm_id") or 0)
+        entry = weeks_by_dorm.setdefault(d_id, {
+            "total": 0,
+            "completed": 0,
+            "latest_week_start": w.get("week_start"),
+            "latest_week_number": w.get("week_number"),
+            "latest_status": "pending",
+        })
+        entry["total"] += 1
+        f_status = w.get("final_status") or "pending"
+        p_status = w.get("photo_status") or "none"
+        if f_status == "completed" or p_status == "approved":
+            entry["completed"] += 1
+            completed_weeks_total += 1
+        elif f_status == "pending" and p_status == "submitted":
+            pending_reviews_total += 1
+
+        if entry["total"] == 1:
+            if f_status == "completed" or p_status == "approved":
+                entry["latest_status"] = "completed"
+            elif f_status == "fined":
+                entry["latest_status"] = "fined"
+            elif p_status == "submitted":
+                entry["latest_status"] = "review_pending"
+            elif p_status == "rejected":
+                entry["latest_status"] = "rejected"
+            else:
+                entry["latest_status"] = "in_progress"
+
+    dorms_out: List[Dict[str, Any]] = []
+    active_count = 0
+    setup_count = 0
+    new_dorms_7d = 0
+    dorms_with_ai = 0
+    for d in dorm_rows:
+        d_id = int(d["dorm_id"])
+        admin_id = int(d["admin_id"])
+        admin_member = members_by_dorm_user.get((d_id, admin_id)) or {}
+        admin_user = users_by_id.get(admin_id) or {}
+        admin_name = admin_member.get("name") or admin_user.get("name") or f"ID {admin_id}"
+        admin_username = (admin_member.get("username") or admin_user.get("username") or "").lstrip("@")
+        status_val = d.get("status") or "active"
+        has_ai = bool(d.get("has_ai_key"))
+        is_new = _is_recent_timestamp(d.get("created_at"), now_utc, days=7)
+
+        if status_val == "active":
+            active_count += 1
+        else:
+            setup_count += 1
+        if has_ai:
+            dorms_with_ai += 1
+        if is_new:
+            new_dorms_7d += 1
+
+        f_stats = fines_by_dorm.get(d_id, {"unpaid_etb": 0, "unpaid_count": 0, "paid_etb": 0})
+        w_stats = weeks_by_dorm.get(d_id, {"total": 0, "completed": 0, "latest_week_start": None, "latest_week_number": None, "latest_status": "none"})
+        dorms_out.append({
+            "dorm_id": d_id,
+            "topic_id": d.get("topic_id"),
+            "dorm_name": d.get("dorm_name") or f"Dorm {d_id}",
+            "dorm_code": d.get("dorm_code") or "",
+            "status": status_val,
+            "is_new": is_new,
+            "admin_id": admin_id,
+            "admin_name": admin_name,
+            "admin_username": admin_username,
+            "member_count": member_count_by_dorm.get(d_id, 0),
+            "connected_members": connected_by_dorm.get(d_id, 0),
+            "expected_members": d.get("expected_members"),
+            "cleaners_per_week": int(d.get("cleaners_per_week") or 2),
+            "fine_amount": int(d.get("fine_amount") or 100),
+            "start_date": d.get("start_date") or "",
+            "has_ai_key": has_ai,
+            "unpaid_fines_etb": f_stats["unpaid_etb"],
+            "unpaid_fines_count": f_stats["unpaid_count"],
+            "paid_fines_etb": f_stats["paid_etb"],
+            "total_weeks": w_stats["total"],
+            "completed_weeks": w_stats["completed"],
+            "latest_week_start": w_stats["latest_week_start"],
+            "latest_week_status": w_stats["latest_status"],
+            "created_at": d.get("created_at"),
+            "updated_at": d.get("updated_at"),
+        })
+
+    connected_unique = sum(1 for u_id in dorm_member_user_ids if (users_by_id.get(u_id) or {}).get("chat_id") is not None)
+    # Also count dm_chat_id directly on dorm_members when users row is absent
+    connected_member_ids = {m["user_id"] for m in memberships if m["dm_connected"]}
+    unique_total_users = len(dorm_member_user_ids | set(users_by_id.keys()))
+    connected_total_users = len(connected_member_ids | {int(u["user_id"]) for u in user_rows if u.get("chat_id") is not None})
+
+    return {
+        "summary": {
+            "total_dorms": len(dorms_out),
+            "active_dorms": active_count,
+            "setup_dorms": setup_count,
+            "new_dorms_7d": new_dorms_7d,
+            "dorms_with_ai": dorms_with_ai,
+            "total_memberships": len(memberships),
+            "unique_users": unique_total_users,
+            "connected_users": connected_total_users,
+            "dm_only_users": len(standalone_users),
+            "admin_memberships": sum(1 for m in memberships if m["is_admin"]),
+            "total_unpaid_fines_etb": total_unpaid_etb,
+            "total_paid_fines_etb": total_paid_etb,
+            "completed_weeks": completed_weeks_total,
+            "pending_reviews": pending_reviews_total,
+        },
+        "dorms": dorms_out,
+        "memberships": memberships,
+        "standalone_users": standalone_users,
+    }
+
+async def get_admin_overview() -> Dict[str, Any]:
+    """Return full platform overview for authenticated bot platform administrators."""
+    return await asyncio.to_thread(_get_admin_overview_sync)
 
 def _update_dorm_status_sync(dorm_id: int, status: str) -> None:
     with _get_connection() as conn:

@@ -61,13 +61,14 @@ app = FastAPI(
 async def prevent_stale_dashboard_cache(request: Request, call_next):
     """Ensure API endpoints and dashboard HTML are never cached by browsers or proxies."""
     response = await call_next(request)
-    if request.url.path.startswith("/api/") or request.url.path in ("/", "/dashboard", "/status", "/bot-status"):
+    if request.url.path.startswith("/api/") or request.url.path in ("/", "/dashboard", "/status", "/bot-status", "/admin"):
         if "cache-control" not in response.headers:
             response.headers["Cache-Control"] = "no-store, no-cache, must-revalidate, max-age=0"
             response.headers["Pragma"] = "no-cache"
     return response
 
 AUTH_COOKIE_NAME = "dorm_dashboard_session"
+ADMIN_AUTH_COOKIE_NAME = "dorm_admin_session"
 TELEGRAM_LOGIN_MAX_AGE_SECONDS = 300
 DASHBOARD_SESSION_SECONDS = 8 * 60 * 60
 
@@ -75,6 +76,9 @@ class DashboardApprovalRequest(BaseModel):
     week_start: str
     rating: int = Field(default=5, ge=1, le=5)
     review_text: Optional[str] = Field(default=None, max_length=500)
+
+class AdminKeyLoginRequest(BaseModel):
+    access_key: str = Field(min_length=1, max_length=256)
 
 def _session_signing_key() -> bytes:
     if not config.BOT_TOKEN:
@@ -116,6 +120,80 @@ async def _require_dorm_member(request: Request, dorm: Dict[str, Any]) -> int:
     if not member and user_id != dorm.get("admin_id") and user_id != getattr(config, "ADMIN_ID", 0):
         raise HTTPException(status_code=403, detail="Only members of this dorm can access this information.")
     return user_id
+
+def _configured_platform_admin_id() -> int:
+    try:
+        return int(getattr(config, "ADMIN_ID", 0) or 0)
+    except (TypeError, ValueError):
+        return 0
+
+def _configured_web_admin_key() -> str:
+    return str(getattr(config, "WEB_ADMIN_KEY", "") or "").strip()
+
+def _admin_signing_key() -> Optional[bytes]:
+    key = _configured_web_admin_key()
+    if not key:
+        return None
+    return hashlib.sha256(key.encode("utf-8") + b":platform-admin-session").digest()
+
+def _create_admin_key_session(expires_at: int) -> str:
+    signing_key = _admin_signing_key()
+    if not signing_key:
+        raise HTTPException(status_code=503, detail="Admin access key login is not enabled.")
+    payload = base64.urlsafe_b64encode(f"admin:{expires_at}".encode("ascii")).decode("ascii").rstrip("=")
+    signature = hmac.new(signing_key, payload.encode("ascii"), hashlib.sha256).hexdigest()
+    return f"{payload}.{signature}"
+
+def _has_valid_admin_key_session(request: Request) -> bool:
+    signing_key = _admin_signing_key()
+    if not signing_key:
+        return False
+    token = request.cookies.get(ADMIN_AUTH_COOKIE_NAME)
+    if not token or "." not in token:
+        return False
+    payload, signature = token.rsplit(".", 1)
+    expected = hmac.new(signing_key, payload.encode("ascii"), hashlib.sha256).hexdigest()
+    if not hmac.compare_digest(signature, expected):
+        return False
+    try:
+        padded = payload + "=" * (-len(payload) % 4)
+        role, expiry_text = base64.urlsafe_b64decode(padded).decode("ascii").split(":", 1)
+        expiry = int(expiry_text)
+    except (ValueError, UnicodeDecodeError, binascii.Error):
+        return False
+    return role == "admin" and expiry > int(time.time())
+
+def _get_platform_admin_context(request: Request) -> Dict[str, Any]:
+    if _has_valid_admin_key_session(request):
+        return {
+            "authenticated": True,
+            "is_admin": True,
+            "user_id": None,
+            "auth_method": "admin_key",
+        }
+    user_id = _dashboard_session_user_id(request)
+    if user_id is not None:
+        admin_id = _configured_platform_admin_id()
+        return {
+            "authenticated": True,
+            "is_admin": bool(admin_id > 0 and user_id == admin_id),
+            "user_id": user_id,
+            "auth_method": "telegram",
+        }
+    return {
+        "authenticated": False,
+        "is_admin": False,
+        "user_id": None,
+        "auth_method": None,
+    }
+
+def _require_platform_admin(request: Request) -> Dict[str, Any]:
+    ctx = _get_platform_admin_context(request)
+    if not ctx["authenticated"]:
+        raise HTTPException(status_code=401, detail="Admin authentication required.")
+    if not ctx["is_admin"]:
+        raise HTTPException(status_code=403, detail="Only the bot platform admin can access this page.")
+    return ctx
 
 def _is_https_request(request: Request) -> bool:
     forwarded_proto = request.headers.get("x-forwarded-proto", "").split(",", 1)[0].strip().lower()
@@ -278,6 +356,89 @@ async def get_public_bot_status() -> Dict[str, Any]:
             "members": stats["total_members"],
             "connected_members": stats["connected_members"]
         }
+    }
+
+@app.get("/api/admin/session", response_class=JSONResponse)
+async def get_admin_session_state(request: Request) -> Dict[str, Any]:
+    """Return current platform admin authentication status without exposing secrets or data."""
+    ctx = _get_platform_admin_context(request)
+    admin_id = _configured_platform_admin_id()
+    telegram_enabled = bool(getattr(config, "BOT_USERNAME", "") and getattr(config, "BOT_TOKEN", "") and admin_id > 0)
+    return {
+        **ctx,
+        "telegram_login_enabled": telegram_enabled,
+        "admin_key_enabled": bool(_configured_web_admin_key()),
+        "admin_id_configured": admin_id > 0,
+    }
+
+@app.post("/api/admin/login", response_class=JSONResponse)
+async def admin_key_login(request: Request, payload: AdminKeyLoginRequest) -> JSONResponse:
+    """Authenticate platform admin via optional dedicated WEB_ADMIN_KEY secret."""
+    _check_same_origin(request)
+    expected = _configured_web_admin_key()
+    if not expected:
+        raise HTTPException(status_code=503, detail="Admin access key login is not enabled.")
+    provided = (payload.access_key or "").strip()
+    if not hmac.compare_digest(provided.encode("utf-8"), expected.encode("utf-8")):
+        raise HTTPException(status_code=401, detail="Invalid admin access key.")
+
+    expires_at = int(time.time()) + DASHBOARD_SESSION_SECONDS
+    response = JSONResponse({"authenticated": True, "is_admin": True, "auth_method": "admin_key"})
+    response.set_cookie(
+        ADMIN_AUTH_COOKIE_NAME,
+        _create_admin_key_session(expires_at),
+        max_age=DASHBOARD_SESSION_SECONDS,
+        httponly=True,
+        secure=_is_https_request(request),
+        samesite="strict",
+        path="/",
+    )
+    return response
+
+@app.post("/api/admin/logout", response_class=JSONResponse)
+async def admin_logout(request: Request) -> JSONResponse:
+    """Sign out of both admin key session and Telegram dashboard session."""
+    _check_same_origin(request)
+    response = JSONResponse({"authenticated": False, "is_admin": False})
+    secure_flag = _is_https_request(request)
+    for cookie_name in (ADMIN_AUTH_COOKIE_NAME, AUTH_COOKIE_NAME):
+        response.delete_cookie(
+            cookie_name,
+            path="/",
+            secure=secure_flag,
+            httponly=True,
+            samesite="strict",
+        )
+    return response
+
+@app.get("/api/admin/overview", response_class=JSONResponse)
+async def get_admin_platform_overview(request: Request) -> Dict[str, Any]:
+    """Authenticated platform-admin inventory of new dorms, users, fines, and AI coverage."""
+    auth_ctx = _require_platform_admin(request)
+    from services.ai_service import get_available_ai_providers
+
+    overview = await db.get_admin_overview()
+    providers = get_available_ai_providers(allow_env_fallback=True)
+    return {
+        "status": "online",
+        "service": "Dorm Inspector Bot",
+        "uptime": format_uptime(get_uptime_seconds()),
+        "current_date": config.get_current_date().strftime("%A, %b %d, %Y"),
+        "timezone": str(config.TIMEZONE),
+        "database": {
+            "engine": "PostgreSQL" if db.is_postgres() else "SQLite",
+            "status": "connected",
+        },
+        "ai": {
+            "server_ai_set": len(providers) > 0,
+            "server_providers": providers,
+            "dorms_with_ai": overview["summary"]["dorms_with_ai"],
+        },
+        "auth": {
+            "method": auth_ctx["auth_method"],
+            "user_id": auth_ctx["user_id"],
+        },
+        **overview,
     }
 
 @app.get("/api/status", response_class=JSONResponse)
@@ -2236,7 +2397,10 @@ PUBLIC_STATUS_HTML = """<!DOCTYPE html>
 
     <div class="footer">
       <span id="last-updated">Updating...</span>
-      <a href="/">← Open Dorm Portal</a>
+      <div style="display:flex;gap:14px;align-items:center;">
+        <a href="/admin">Admin</a>
+        <a href="/">← Open Dorm Portal</a>
+      </div>
     </div>
   </main>
 
@@ -2293,6 +2457,810 @@ PUBLIC_STATUS_HTML = """<!DOCTYPE html>
 </body>
 </html>
 """
+
+ADMIN_HTML = """<!DOCTYPE html>
+<html lang="en" class="dark">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <title>Dorm Inspector · Admin Console</title>
+  <style>
+    * { box-sizing: border-box; margin: 0; padding: 0; }
+    body {
+      background: #09090b;
+      color: #f4f4f5;
+      font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
+      min-height: 100vh;
+      padding: 24px 16px 40px;
+    }
+    .wrap {
+      width: 100%;
+      max-width: 1120px;
+      margin: 0 auto;
+    }
+    .header {
+      display: flex;
+      flex-wrap: wrap;
+      align-items: center;
+      justify-content: space-between;
+      gap: 12px;
+      margin-bottom: 20px;
+    }
+    .title {
+      font-size: 20px;
+      font-weight: 700;
+      letter-spacing: -0.02em;
+    }
+    .sub {
+      color: #a1a1aa;
+      font-size: 13px;
+      margin-top: 3px;
+    }
+    .actions {
+      display: flex;
+      flex-wrap: wrap;
+      align-items: center;
+      gap: 8px;
+    }
+    .pill {
+      display: inline-flex;
+      align-items: center;
+      gap: 6px;
+      background: #141417;
+      border: 1px solid #27272a;
+      border-radius: 999px;
+      padding: 5px 11px;
+      font-size: 12px;
+      font-weight: 600;
+      color: #d4d4d8;
+    }
+    .dot {
+      width: 7px;
+      height: 7px;
+      border-radius: 50%;
+      background: #4ade80;
+    }
+    .btn {
+      background: #18181b;
+      color: #e4e4e7;
+      border: 1px solid #27272a;
+      border-radius: 8px;
+      padding: 7px 12px;
+      font-size: 12px;
+      font-weight: 600;
+      cursor: pointer;
+      text-decoration: none;
+    }
+    .btn:hover { background: #27272a; }
+    .btn-primary {
+      background: #f4f4f5;
+      color: #09090b;
+      border-color: #f4f4f5;
+    }
+    .btn-primary:hover { background: #e4e4e7; }
+    .hidden { display: none !important; }
+
+    .auth-card {
+      max-width: 460px;
+      margin: 48px auto;
+      background: #111114;
+      border: 1px solid #27272a;
+      border-radius: 14px;
+      padding: 24px;
+    }
+    .auth-tag {
+      display: inline-block;
+      font-size: 11px;
+      font-weight: 600;
+      text-transform: uppercase;
+      letter-spacing: 0.06em;
+      color: #fbbf24;
+      background: rgba(251, 191, 36, 0.1);
+      border: 1px solid rgba(251, 191, 36, 0.3);
+      border-radius: 999px;
+      padding: 3px 10px;
+      margin-bottom: 12px;
+    }
+    .auth-title {
+      font-size: 18px;
+      font-weight: 700;
+      margin-bottom: 6px;
+    }
+    .auth-desc {
+      font-size: 13px;
+      color: #a1a1aa;
+      line-height: 1.5;
+      margin-bottom: 16px;
+    }
+    .auth-box {
+      border-top: 1px solid #27272a;
+      padding-top: 16px;
+      margin-top: 14px;
+    }
+    .auth-label {
+      display: block;
+      font-size: 12px;
+      font-weight: 600;
+      color: #a1a1aa;
+      margin-bottom: 6px;
+    }
+    .input-row {
+      display: flex;
+      gap: 8px;
+    }
+    input[type="password"], input[type="search"] {
+      width: 100%;
+      background: #09090b;
+      color: #f4f4f5;
+      border: 1px solid #27272a;
+      border-radius: 8px;
+      padding: 9px 12px;
+      font-size: 13px;
+      outline: none;
+    }
+    input[type="password"]:focus, input[type="search"]:focus {
+      border-color: #71717a;
+    }
+    .auth-msg {
+      font-size: 12px;
+      color: #f87171;
+      margin-top: 10px;
+      min-height: 18px;
+    }
+
+    .grid {
+      display: grid;
+      grid-template-columns: repeat(auto-fit, minmax(220px, 1fr));
+      gap: 12px;
+      margin-bottom: 20px;
+    }
+    .card {
+      background: #111114;
+      border: 1px solid #27272a;
+      border-radius: 12px;
+      padding: 16px;
+    }
+    .label {
+      font-size: 11px;
+      text-transform: uppercase;
+      letter-spacing: 0.06em;
+      color: #a1a1aa;
+      margin-bottom: 8px;
+    }
+    .value {
+      font-size: 26px;
+      font-weight: 700;
+      letter-spacing: -0.02em;
+      line-height: 1.15;
+    }
+    .meta {
+      margin-top: 6px;
+      font-size: 12px;
+      color: #a1a1aa;
+    }
+
+    .toolbar {
+      display: flex;
+      flex-wrap: wrap;
+      align-items: center;
+      justify-content: space-between;
+      gap: 12px;
+      margin-bottom: 14px;
+    }
+    .search-wrap {
+      flex: 1 1 260px;
+      max-width: 380px;
+    }
+    .tabs {
+      display: flex;
+      flex-wrap: wrap;
+      gap: 6px;
+    }
+    .tab {
+      background: #141417;
+      color: #a1a1aa;
+      border: 1px solid #27272a;
+      border-radius: 999px;
+      padding: 5px 12px;
+      font-size: 12px;
+      font-weight: 600;
+      cursor: pointer;
+    }
+    .tab.active {
+      background: #f4f4f5;
+      color: #09090b;
+      border-color: #f4f4f5;
+    }
+
+    .section {
+      background: #111114;
+      border: 1px solid #27272a;
+      border-radius: 12px;
+      margin-bottom: 18px;
+      overflow: hidden;
+    }
+    .section-head {
+      display: flex;
+      flex-wrap: wrap;
+      align-items: center;
+      justify-content: space-between;
+      gap: 10px;
+      padding: 14px 16px;
+      border-bottom: 1px solid #27272a;
+    }
+    .section-title {
+      font-size: 14px;
+      font-weight: 700;
+    }
+    .section-sub {
+      font-size: 12px;
+      color: #a1a1aa;
+    }
+    .table-wrap {
+      overflow-x: auto;
+    }
+    table {
+      width: 100%;
+      border-collapse: collapse;
+      font-size: 12.5px;
+    }
+    th, td {
+      padding: 10px 14px;
+      text-align: left;
+      border-bottom: 1px solid #1e1e22;
+      vertical-align: top;
+      white-space: nowrap;
+    }
+    th {
+      font-size: 11px;
+      text-transform: uppercase;
+      letter-spacing: 0.05em;
+      color: #71717a;
+      background: #0d0d10;
+    }
+    tr:last-child td { border-bottom: none; }
+    tr:hover td { background: rgba(255, 255, 255, 0.02); }
+    .mono { font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; font-size: 11.5px; }
+    .muted { color: #a1a1aa; font-size: 11.5px; }
+    .badge {
+      display: inline-block;
+      padding: 2px 8px;
+      border-radius: 999px;
+      font-size: 11px;
+      font-weight: 600;
+      border: 1px solid #27272a;
+    }
+    .b-ok { color: #4ade80; border-color: rgba(74, 222, 128, 0.3); background: rgba(74, 222, 128, 0.08); }
+    .b-warn { color: #fbbf24; border-color: rgba(251, 191, 36, 0.3); background: rgba(251, 191, 36, 0.08); }
+    .b-new { color: #38bdf8; border-color: rgba(56, 189, 248, 0.35); background: rgba(56, 189, 248, 0.1); }
+    .b-muted { color: #a1a1aa; background: #18181b; }
+    .b-err { color: #f87171; border-color: rgba(248, 113, 113, 0.3); background: rgba(248, 113, 113, 0.08); }
+    .code-link {
+      color: #e4e4e7;
+      text-decoration: underline;
+      text-decoration-color: #52525b;
+    }
+    .empty {
+      padding: 24px 16px;
+      text-align: center;
+      color: #71717a;
+      font-size: 13px;
+    }
+  </style>
+</head>
+<body>
+  <main class="wrap">
+    <div class="header">
+      <div>
+        <h1 class="title">Dorm Inspector · Admin Console</h1>
+        <p class="sub" id="admin-subtitle">Bot administrator access required</p>
+      </div>
+      <div class="actions">
+        <span class="pill"><span class="dot"></span><span id="admin-status-pill">LOCKED</span></span>
+        <button class="btn hidden" id="admin-refresh-btn" onclick="loadAdminOverview()">Refresh</button>
+        <button class="btn hidden" id="admin-logout-btn" onclick="adminLogout()">Sign Out</button>
+        <a class="btn" href="/status">Public Status</a>
+        <a class="btn" href="/">Dorm Portal</a>
+      </div>
+    </div>
+
+    <section id="admin-login-gate" class="auth-card">
+      <span class="auth-tag">Admin Only</span>
+      <h2 class="auth-title">Sign in to Admin Console</h2>
+      <p class="auth-desc" id="admin-gate-desc">
+        Authenticate as the configured bot administrator to view newly registered dorms, member rosters, DM connections, AI keys, and fines.
+      </p>
+
+      <div id="admin-telegram-box" class="auth-box hidden">
+        <span class="auth-label">Sign in with Telegram (ADMIN_ID)</span>
+        <div id="admin-telegram-widget"></div>
+      </div>
+
+      <form id="admin-key-form" class="auth-box hidden" onsubmit="submitAdminKey(event)">
+        <label class="auth-label" for="admin-key-input">Admin Access Key</label>
+        <div class="input-row">
+          <input id="admin-key-input" type="password" autocomplete="current-password" placeholder="Enter WEB_ADMIN_KEY" required>
+          <button type="submit" class="btn btn-primary">Unlock</button>
+        </div>
+      </form>
+
+      <p id="admin-auth-msg" class="auth-msg"></p>
+    </section>
+
+    <div id="admin-content" class="hidden">
+      <div class="grid">
+        <section class="card">
+          <div class="label">Registered Dorms</div>
+          <div class="value" id="kpi-dorms">0</div>
+          <div class="meta" id="kpi-dorms-meta">--</div>
+        </section>
+        <section class="card">
+          <div class="label">Registered Users</div>
+          <div class="value" id="kpi-users">0</div>
+          <div class="meta" id="kpi-users-meta">--</div>
+        </section>
+        <section class="card">
+          <div class="label">AI &amp; Cleaning Weeks</div>
+          <div class="value" id="kpi-ai">0</div>
+          <div class="meta" id="kpi-ai-meta">--</div>
+        </section>
+        <section class="card">
+          <div class="label">Fines &amp; Uptime</div>
+          <div class="value" id="kpi-fines">0 ETB</div>
+          <div class="meta" id="kpi-fines-meta">--</div>
+        </section>
+      </div>
+
+      <div class="toolbar">
+        <div class="search-wrap">
+          <input id="admin-search" type="search" placeholder="Search dorms, users, @username, IDs, or codes..." oninput="renderAdminTables()">
+        </div>
+        <div class="tabs" id="dorm-filter-tabs">
+          <button class="tab active" data-filter="all" onclick="setDormFilter('all', this)">All Dorms</button>
+          <button class="tab" data-filter="new" onclick="setDormFilter('new', this)">New (7d)</button>
+          <button class="tab" data-filter="active" onclick="setDormFilter('active', this)">Active</button>
+          <button class="tab" data-filter="setup" onclick="setDormFilter('setup', this)">In Setup</button>
+          <button class="tab" data-filter="ai" onclick="setDormFilter('ai', this)">Custom AI</button>
+        </div>
+      </div>
+
+      <section class="section">
+        <div class="section-head">
+          <div>
+            <div class="section-title">Registered Dorms (<span id="dorms-visible-count">0</span>)</div>
+            <div class="section-sub">Ordered newest first · raw AI keys are never displayed</div>
+          </div>
+        </div>
+        <div class="table-wrap">
+          <table>
+            <thead>
+              <tr>
+                <th>Dorm</th>
+                <th>Code &amp; Telegram IDs</th>
+                <th>Admin</th>
+                <th>Members</th>
+                <th>AI &amp; Week</th>
+                <th>Fines</th>
+                <th>Registered</th>
+              </tr>
+            </thead>
+            <tbody id="admin-dorms-body"></tbody>
+          </table>
+        </div>
+      </section>
+
+      <section class="section">
+        <div class="section-head">
+          <div>
+            <div class="section-title">Registered Users &amp; Members (<span id="users-visible-count">0</span>)</div>
+            <div class="section-sub">Memberships inside dorms ordered most recent first</div>
+          </div>
+          <div class="tabs">
+            <button class="tab active" data-ufilter="all" onclick="setUserFilter('all', this)">All</button>
+            <button class="tab" data-ufilter="dm" onclick="setUserFilter('dm', this)">DM Connected</button>
+            <button class="tab" data-ufilter="admins" onclick="setUserFilter('admins', this)">Dorm Admins</button>
+            <button class="tab" data-ufilter="nodm" onclick="setUserFilter('nodm', this)">No DM Yet</button>
+          </div>
+        </div>
+        <div class="table-wrap">
+          <table>
+            <thead>
+              <tr>
+                <th>User</th>
+                <th>Dorm</th>
+                <th>Role</th>
+                <th>DM Status</th>
+                <th>Tsidat</th>
+                <th>Joined</th>
+              </tr>
+            </thead>
+            <tbody id="admin-users-body"></tbody>
+          </table>
+        </div>
+      </section>
+
+      <section id="standalone-users-section" class="section hidden">
+        <div class="section-head">
+          <div>
+            <div class="section-title">Bot DM Users Not Yet in a Dorm (<span id="standalone-count">0</span>)</div>
+            <div class="section-sub">Users who ran /start in private DM without joining a dorm</div>
+          </div>
+        </div>
+        <div class="table-wrap">
+          <table>
+            <thead>
+              <tr>
+                <th>User</th>
+                <th>DM Status</th>
+                <th>Last Seen</th>
+              </tr>
+            </thead>
+            <tbody id="admin-standalone-body"></tbody>
+          </table>
+        </div>
+      </section>
+    </div>
+  </main>
+
+  <script>
+    let adminData = null;
+    let activeDormFilter = 'all';
+    let activeUserFilter = 'all';
+    let telegramWidgetMounted = false;
+
+    function escapeHtml(value) {
+      return String(value ?? '')
+        .replace(/&/g, '&amp;')
+        .replace(/</g, '&lt;')
+        .replace(/>/g, '&gt;')
+        .replace(/"/g, '&quot;')
+        .replace(/'/g, '&#39;');
+    }
+
+    function formatShortTime(iso) {
+      if (!iso) return '—';
+      const d = new Date(iso);
+      if (Number.isNaN(d.getTime())) return String(iso).slice(0, 16);
+      return d.toLocaleString(undefined, { month: 'short', day: 'numeric', year: 'numeric' });
+    }
+
+    async function mountAdminTelegramWidget() {
+      if (telegramWidgetMounted) return;
+      const box = document.getElementById('admin-telegram-box');
+      const container = document.getElementById('admin-telegram-widget');
+      try {
+        const res = await fetch('/api/auth/config', { cache: 'no-store' });
+        const cfg = await res.json();
+        const username = (cfg.bot_username || '').replace(/^@/, '');
+        if (!username || !container) return;
+        const script = document.createElement('script');
+        script.async = true;
+        script.src = 'https://telegram.org/js/telegram-widget.js?22';
+        script.setAttribute('data-telegram-login', username);
+        script.setAttribute('data-size', 'medium');
+        script.setAttribute('data-userpic', 'false');
+        script.setAttribute('data-onauth', 'onAdminTelegramAuth(user)');
+        container.appendChild(script);
+        box.classList.remove('hidden');
+        telegramWidgetMounted = true;
+      } catch (err) {
+        // Fallback auth message handled by checkAdminSession
+      }
+    }
+
+    async function onAdminTelegramAuth(user) {
+      const msg = document.getElementById('admin-auth-msg');
+      if (msg) msg.innerText = 'Verifying Telegram sign-in...';
+      try {
+        const res = await fetch('/api/auth/telegram', {
+          method: 'POST',
+          credentials: 'same-origin',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify(user)
+        });
+        const data = await res.json();
+        if (!res.ok) throw new Error(data.detail || 'Telegram sign-in failed.');
+        await initAdminPage();
+      } catch (err) {
+        if (msg) msg.innerText = err.message || 'Telegram sign-in failed.';
+      }
+    }
+
+    async function submitAdminKey(event) {
+      event.preventDefault();
+      const input = document.getElementById('admin-key-input');
+      const msg = document.getElementById('admin-auth-msg');
+      if (!input) return;
+      if (msg) msg.innerText = '';
+      try {
+        const res = await fetch('/api/admin/login', {
+          method: 'POST',
+          credentials: 'same-origin',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ access_key: input.value })
+        });
+        const data = await res.json();
+        if (!res.ok) throw new Error(data.detail || 'Invalid admin key.');
+        input.value = '';
+        await initAdminPage();
+      } catch (err) {
+        if (msg) msg.innerText = err.message || 'Sign-in failed.';
+      }
+    }
+
+    async function adminLogout() {
+      try {
+        await fetch('/api/admin/logout', {
+          method: 'POST',
+          credentials: 'same-origin',
+          headers: { 'Content-Type': 'application/json' },
+          body: '{}'
+        });
+      } finally {
+        adminData = null;
+        await initAdminPage();
+      }
+    }
+
+    function setDormFilter(filter, btn) {
+      activeDormFilter = filter;
+      document.querySelectorAll('#dorm-filter-tabs .tab').forEach(t => t.classList.remove('active'));
+      if (btn) btn.classList.add('active');
+      renderAdminTables();
+    }
+
+    function setUserFilter(filter, btn) {
+      activeUserFilter = filter;
+      btn.parentElement.querySelectorAll('.tab').forEach(t => t.classList.remove('active'));
+      if (btn) btn.classList.add('active');
+      renderAdminTables();
+    }
+
+    function renderAdminTables() {
+      if (!adminData) return;
+      const query = (document.getElementById('admin-search').value || '').trim().toLowerCase();
+
+      const dorms = (adminData.dorms || []).filter(d => {
+        if (activeDormFilter === 'new' && !d.is_new) return false;
+        if (activeDormFilter === 'active' && d.status !== 'active') return false;
+        if (activeDormFilter === 'setup' && d.status === 'active') return false;
+        if (activeDormFilter === 'ai' && !d.has_ai_key) return false;
+        if (!query) return true;
+        const hay = `${d.dorm_name} ${d.dorm_code} ${d.dorm_id} ${d.admin_name} ${d.admin_username} ${d.admin_id}`.toLowerCase();
+        return hay.includes(query);
+      });
+
+      document.getElementById('dorms-visible-count').innerText = dorms.length;
+      const dormsBody = document.getElementById('admin-dorms-body');
+      if (dorms.length === 0) {
+        dormsBody.innerHTML = '<tr><td colspan="7" class="empty">No matching dorms found.</td></tr>';
+      } else {
+        dormsBody.innerHTML = dorms.map(d => {
+          const statusBadge = d.status === 'active'
+            ? '<span class="badge b-ok">active</span>'
+            : '<span class="badge b-warn">setup</span>';
+          const newBadge = d.is_new ? ' <span class="badge b-new">NEW</span>' : '';
+          const topicLine = d.topic_id ? ` · Topic ${escapeHtml(d.topic_id)}` : '';
+          const expected = d.expected_members ? ` / ${escapeHtml(d.expected_members)}` : '';
+          const aiBadge = d.has_ai_key
+            ? '<span class="badge b-ok">Dorm AI Set</span>'
+            : '<span class="badge b-muted">No Dorm AI</span>';
+          const admUser = d.admin_username ? `@${escapeHtml(d.admin_username)} · ` : '';
+          const finesBadge = d.unpaid_fines_etb > 0
+            ? `<span class="badge b-err">${escapeHtml(d.unpaid_fines_etb)} ETB unpaid</span>`
+            : '<span class="badge b-muted">0 unpaid</span>';
+          const codeHtml = d.dorm_code
+            ? `<a class="code-link mono" href="/?code=${encodeURIComponent(d.dorm_code)}">${escapeHtml(d.dorm_code)}</a>`
+            : '<span class="muted">—</span>';
+          return `
+            <tr>
+              <td>
+                <div><strong>${escapeHtml(d.dorm_name)}</strong>${newBadge}</div>
+                <div style="margin-top:4px;">${statusBadge} <span class="muted">Starts ${escapeHtml(d.start_date || '—')}</span></div>
+              </td>
+              <td>
+                <div>${codeHtml}</div>
+                <div class="muted mono">${escapeHtml(d.dorm_id)}${topicLine}</div>
+              </td>
+              <td>
+                <div>${escapeHtml(d.admin_name)}</div>
+                <div class="muted mono">${admUser}${escapeHtml(d.admin_id)}</div>
+              </td>
+              <td>
+                <div><strong>${escapeHtml(d.member_count)}${expected}</strong></div>
+                <div class="muted">${escapeHtml(d.connected_members)} DM connected</div>
+              </td>
+              <td>
+                <div>${aiBadge}</div>
+                <div class="muted">${escapeHtml(d.completed_weeks)}/${escapeHtml(d.total_weeks)} wks · ${escapeHtml(d.latest_week_status)}</div>
+              </td>
+              <td>
+                <div>${finesBadge}</div>
+                <div class="muted">Fine: ${escapeHtml(d.fine_amount)} ETB</div>
+              </td>
+              <td>
+                <div>${escapeHtml(formatShortTime(d.created_at))}</div>
+                <div class="muted">Upd: ${escapeHtml(formatShortTime(d.updated_at))}</div>
+              </td>
+            </tr>
+          `;
+        }).join('');
+      }
+
+      const memberships = (adminData.memberships || []).filter(m => {
+        if (activeUserFilter === 'dm' && !m.dm_connected) return false;
+        if (activeUserFilter === 'admins' && !m.is_admin) return false;
+        if (activeUserFilter === 'nodm' && m.dm_connected) return false;
+        if (!query) return true;
+        const hay = `${m.name} ${m.username} ${m.user_id} ${m.dorm_name} ${m.dorm_code}`.toLowerCase();
+        return hay.includes(query);
+      });
+
+      document.getElementById('users-visible-count').innerText = memberships.length;
+      const usersBody = document.getElementById('admin-users-body');
+      if (memberships.length === 0) {
+        usersBody.innerHTML = '<tr><td colspan="6" class="empty">No matching members found.</td></tr>';
+      } else {
+        usersBody.innerHTML = memberships.map(m => {
+          const uname = m.username ? `@${escapeHtml(m.username)} · ` : '';
+          const roleBadge = m.is_admin
+            ? '<span class="badge b-warn">Admin</span>'
+            : '<span class="badge b-muted">Member</span>';
+          const dmBadge = m.dm_connected
+            ? '<span class="badge b-ok">Connected</span>'
+            : '<span class="badge b-muted">Not started</span>';
+          const newBadge = m.is_new ? ' <span class="badge b-new">NEW</span>' : '';
+          return `
+            <tr>
+              <td>
+                <div><strong>${escapeHtml(m.name)}</strong>${newBadge}</div>
+                <div class="muted mono">${uname}${escapeHtml(m.user_id)}</div>
+              </td>
+              <td>
+                <div>${escapeHtml(m.dorm_name)}</div>
+                <div class="muted mono">${escapeHtml(m.dorm_code || m.dorm_id)}</div>
+              </td>
+              <td>${roleBadge}</td>
+              <td>${dmBadge}</td>
+              <td class="mono">${escapeHtml(m.tsidat_balance)}</td>
+              <td>${escapeHtml(formatShortTime(m.joined_at))}</td>
+            </tr>
+          `;
+        }).join('');
+      }
+
+      const standalone = (adminData.standalone_users || []).filter(u => {
+        if (!query) return true;
+        return `${u.name} ${u.username} ${u.user_id}`.toLowerCase().includes(query);
+      });
+      const standaloneSection = document.getElementById('standalone-users-section');
+      document.getElementById('standalone-count').innerText = standalone.length;
+      if (standalone.length > 0) {
+        standaloneSection.classList.remove('hidden');
+        document.getElementById('admin-standalone-body').innerHTML = standalone.map(u => {
+          const uname = u.username ? `@${escapeHtml(u.username)} · ` : '';
+          const dmBadge = u.dm_connected
+            ? '<span class="badge b-ok">Connected</span>'
+            : '<span class="badge b-muted">Not started</span>';
+          return `
+            <tr>
+              <td>
+                <div><strong>${escapeHtml(u.name)}</strong></div>
+                <div class="muted mono">${uname}${escapeHtml(u.user_id)}</div>
+              </td>
+              <td>${dmBadge}</td>
+              <td>${escapeHtml(formatShortTime(u.updated_at))}</td>
+            </tr>
+          `;
+        }).join('');
+      } else {
+        standaloneSection.classList.add('hidden');
+      }
+    }
+
+    async function loadAdminOverview() {
+      const res = await fetch('/api/admin/overview', {
+        credentials: 'same-origin',
+        cache: 'no-store'
+      });
+      if (!res.ok) {
+        await initAdminPage();
+        return;
+      }
+      adminData = await res.json();
+      const s = adminData.summary || {};
+      const ai = adminData.ai || {};
+      const db = adminData.database || {};
+
+      document.getElementById('admin-subtitle').innerText =
+        `${adminData.current_date || ''} · ${db.engine || 'DB'} · Platform Admin View`;
+      document.getElementById('admin-status-pill').innerText = (adminData.status || 'ONLINE').toUpperCase();
+
+      document.getElementById('kpi-dorms').innerText = s.total_dorms ?? 0;
+      document.getElementById('kpi-dorms-meta').innerText =
+        `${s.active_dorms ?? 0} active · ${s.setup_dorms ?? 0} setup · ${s.new_dorms_7d ?? 0} new (7d)`;
+
+      document.getElementById('kpi-users').innerText = s.unique_users ?? 0;
+      document.getElementById('kpi-users-meta').innerText =
+        `${s.connected_users ?? 0} DM connected · ${s.dm_only_users ?? 0} DM-only`;
+
+      document.getElementById('kpi-ai').innerText = `${s.dorms_with_ai ?? 0} Dorm Keys`;
+      document.getElementById('kpi-ai-meta').innerText =
+        `${ai.server_ai_set ? 'Server AI set' : 'Server AI off'} · ${s.completed_weeks ?? 0} done · ${s.pending_reviews ?? 0} pending`;
+
+      document.getElementById('kpi-fines').innerText = `${s.total_unpaid_fines_etb ?? 0} ETB`;
+      document.getElementById('kpi-fines-meta').innerText =
+        `Paid: ${s.total_paid_fines_etb ?? 0} ETB · Uptime: ${adminData.uptime || '--'}`;
+
+      renderAdminTables();
+    }
+
+    async function initAdminPage() {
+      const gate = document.getElementById('admin-login-gate');
+      const content = document.getElementById('admin-content');
+      const refreshBtn = document.getElementById('admin-refresh-btn');
+      const logoutBtn = document.getElementById('admin-logout-btn');
+      const keyForm = document.getElementById('admin-key-form');
+      const msg = document.getElementById('admin-auth-msg');
+      const pill = document.getElementById('admin-status-pill');
+
+      try {
+        const res = await fetch('/api/admin/session', {
+          credentials: 'same-origin',
+          cache: 'no-store'
+        });
+        const state = await res.json();
+
+        if (state.authenticated && state.is_admin) {
+          gate.classList.add('hidden');
+          content.classList.remove('hidden');
+          refreshBtn.classList.remove('hidden');
+          logoutBtn.classList.remove('hidden');
+          if (msg) msg.innerText = '';
+          await loadAdminOverview();
+          return;
+        }
+
+        content.classList.add('hidden');
+        refreshBtn.classList.add('hidden');
+        gate.classList.remove('hidden');
+        pill.innerText = 'LOCKED';
+
+        if (state.authenticated && !state.is_admin) {
+          logoutBtn.classList.remove('hidden');
+          msg.innerText = `Signed in as Telegram user ${state.user_id}, which is not authorized as ADMIN_ID.`;
+        } else {
+          logoutBtn.classList.add('hidden');
+          if (!state.telegram_login_enabled && !state.admin_key_enabled) {
+            msg.innerText = 'No admin sign-in method is configured (set BOT_USERNAME + ADMIN_ID or WEB_ADMIN_KEY).';
+          }
+        }
+
+        if (state.telegram_login_enabled) {
+          await mountAdminTelegramWidget();
+        }
+        if (state.admin_key_enabled) {
+          keyForm.classList.remove('hidden');
+        } else {
+          keyForm.classList.add('hidden');
+        }
+      } catch (err) {
+        gate.classList.remove('hidden');
+        content.classList.add('hidden');
+        if (msg) msg.innerText = 'Could not verify admin session.';
+      }
+    }
+
+    initAdminPage();
+  </script>
+</body>
+</html>
+"""
+
+@app.get("/admin", response_class=HTMLResponse)
+async def serve_admin_console() -> str:
+    """Serve the gated platform administrator console HTML shell."""
+    return ADMIN_HTML
 
 @app.get("/status", response_class=HTMLResponse)
 @app.get("/bot-status", response_class=HTMLResponse)

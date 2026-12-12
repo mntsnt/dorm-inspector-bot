@@ -296,6 +296,7 @@ def get_dorm_dashboard_url(dorm_code: Optional[str]) -> Optional[str]:
 
 DB_PATH = BASE_DIR / os.getenv("DB_NAME", "dorm_inspector.db")
 DATABASE_URL = os.getenv("DATABASE_URL", "").strip().strip('"').strip("'")
+WEB_ADMIN_KEY = os.getenv("WEB_ADMIN_KEY", "").strip()
 
 # Helper map for weekday names to Python weekday index (0=Monday, 6=Sunday)
 DAY_MAP_PYTHON = {
