@@ -698,5 +698,72 @@ class TestWebStatusDashboard(unittest.IsolatedAsyncioTestCase):
         self.assertIsNone(await db.get_dorm(dorm_id))
         self.assertIsNotNone(await db.get_dorm(config.DEFAULT_GROUP_ID))
 
+    async def test_admin_delete_member_and_grouped_members_ui(self):
+        """Admin page groups members by dorm and supports deleting dorm members and DM-only users."""
+        admin_html = await self.client.get("/admin")
+        self.assertEqual(admin_html.status_code, 200)
+        self.assertIn('id="panel-members" class="group-stack hidden"', admin_html.text)
+        self.assertIn("runMemberAction", admin_html.text)
+        self.assertIn("Delete Dorm", admin_html.text)
+
+        dorm_id = -100999888777
+        await db.create_or_update_dorm(
+            dorm_id=dorm_id,
+            admin_id=888001,
+            dorm_name="Grouped Block",
+            start_date="2026-12-14",
+            status="active",
+            dorm_code="DORM-GRP-8888",
+        )
+        await db.add_dorm_member(dorm_id, 888001, "AlphaAdmin", chat_id=888001, is_admin=1)
+        await db.add_dorm_member(dorm_id, 888002, "BetaMember", chat_id=888002, is_admin=0)
+        await db.upsert_user(888099, "StrayDMUser", chat_id=888099, username="stray_dm")
+
+        # Unauthenticated / non-admin blocked from deleting members or standalone users
+        unauth = await self.client.delete(
+            f"/api/admin/dorms/{dorm_id}/members/888002",
+            headers={"Origin": "http://test"},
+        )
+        self.assertEqual(unauth.status_code, 401)
+
+        non_admin = await self.client.delete(
+            f"/api/admin/dorms/{dorm_id}/members/888002",
+            headers={"Origin": "http://test", **self._auth_headers(888001)},
+        )
+        self.assertEqual(non_admin.status_code, 403)
+
+        admin_headers = {"Origin": "http://test", **self._auth_headers(config.ADMIN_ID)}
+
+        # Cannot delete standalone user while they belong to a dorm -> 409
+        conflict = await self.client.delete("/api/admin/users/888002", headers=admin_headers)
+        self.assertEqual(conflict.status_code, 409)
+
+        # Admin removes the dorm admin -> remaining member is promoted automatically
+        del_member = await self.client.delete(
+            f"/api/admin/dorms/{dorm_id}/members/888001",
+            headers=admin_headers,
+        )
+        self.assertEqual(del_member.status_code, 200)
+        self.assertEqual(del_member.json()["name"], "AlphaAdmin")
+
+        remaining = await db.get_dorm_members(dorm_id)
+        self.assertEqual([m["user_id"] for m in remaining], [888002])
+        self.assertEqual(remaining[0]["is_admin"], 1)
+        dorm_after = await db.get_dorm(dorm_id)
+        self.assertEqual(dorm_after["admin_id"], 888002)
+
+        # Removing nonexistent member returns 404
+        missing_member = await self.client.delete(
+            f"/api/admin/dorms/{dorm_id}/members/888001",
+            headers=admin_headers,
+        )
+        self.assertEqual(missing_member.status_code, 404)
+
+        # Admin deletes DM-only standalone user
+        del_dm = await self.client.delete("/api/admin/users/888099", headers=admin_headers)
+        self.assertEqual(del_dm.status_code, 200)
+        overview = await self.client.get("/api/admin/overview", headers=admin_headers)
+        self.assertNotIn(888099, [u["user_id"] for u in overview.json()["standalone_users"]])
+
 if __name__ == "__main__":
     unittest.main()

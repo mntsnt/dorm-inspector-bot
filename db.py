@@ -1176,6 +1176,109 @@ async def admin_delete_dorm(dorm_id: int) -> Tuple[bool, Dict[str, Any]]:
         notify_dorm_change(dorm_id)
     return ok, info
 
+def _admin_remove_dorm_member_sync(dorm_id: int, user_id: int) -> Tuple[bool, Dict[str, Any]]:
+    """Admin-initiated removal of a member from a dorm, preserving admin/pair consistency."""
+    with _get_connection() as conn:
+        cursor = conn.cursor()
+        cursor.execute(
+            "SELECT dorm_id, user_id, name, is_admin FROM dorm_members WHERE dorm_id = ? AND user_id = ?",
+            (dorm_id, user_id),
+        )
+        member = cursor.fetchone()
+        if not member:
+            return False, {"error": "Member not found in this dorm."}
+        member_dict = dict(member)
+
+        cursor.execute("SELECT dorm_name, status FROM dorms WHERE dorm_id = ?", (dorm_id,))
+        dorm_row = cursor.fetchone()
+        dorm_name = (dict(dorm_row).get("dorm_name") if dorm_row else None) or f"Dorm {dorm_id}"
+
+        cursor.execute("DELETE FROM dorm_members WHERE dorm_id = ? AND user_id = ?", (dorm_id, user_id))
+        cursor.execute(
+            "DELETE FROM swap_requests WHERE dorm_id = ? AND (requester_id = ? OR target_id = ?)",
+            (dorm_id, user_id, user_id),
+        )
+        cursor.execute(
+            "DELETE FROM fines WHERE dorm_id = ? AND user_id = ? AND status = 'unpaid'",
+            (dorm_id, user_id),
+        )
+
+        cursor.execute(
+            "SELECT user_id, is_admin FROM dorm_members WHERE dorm_id = ? ORDER BY is_admin DESC, joined_at ASC",
+            (dorm_id,),
+        )
+        remaining = [dict(r) for r in cursor.fetchall()]
+
+        if not remaining:
+            conn.execute(
+                "UPDATE dorms SET status = 'setup', updated_at = CURRENT_TIMESTAMP WHERE dorm_id = ?",
+                (dorm_id,),
+            )
+        elif member_dict.get("is_admin") == 1:
+            has_other_admin = any(r.get("is_admin") == 1 for r in remaining)
+            if not has_other_admin:
+                new_admin_id = remaining[0]["user_id"]
+                conn.execute(
+                    "UPDATE dorm_members SET is_admin = 1 WHERE dorm_id = ? AND user_id = ?",
+                    (dorm_id, new_admin_id),
+                )
+                conn.execute(
+                    "UPDATE dorms SET admin_id = ?, updated_at = CURRENT_TIMESTAMP WHERE dorm_id = ?",
+                    (new_admin_id, dorm_id),
+                )
+
+        cursor.execute(
+            "SELECT * FROM dorm_pairs WHERE dorm_id = ? AND (cleaner1_id = ? OR cleaner2_id = ? OR cleaner3_id = ?)",
+            (dorm_id, user_id, user_id, user_id),
+        )
+        for p_row in cursor.fetchall():
+            p = dict(p_row)
+            p_num = p["pair_number"]
+            c1 = p["cleaner1_id"] if p["cleaner1_id"] != user_id else 0
+            c2 = p["cleaner2_id"] if p["cleaner2_id"] != user_id else 0
+            c3 = (p.get("cleaner3_id") or 0) if (p.get("cleaner3_id") or 0) != user_id else 0
+            if c1 == 0 and c2 == 0 and c3 == 0:
+                conn.execute("DELETE FROM dorm_pairs WHERE dorm_id = ? AND pair_number = ?", (dorm_id, p_num))
+            else:
+                conn.execute(
+                    "UPDATE dorm_pairs SET cleaner1_id = ?, cleaner2_id = ?, cleaner3_id = ? WHERE dorm_id = ? AND pair_number = ?",
+                    (c1, c2, c3, dorm_id, p_num),
+                )
+
+        conn.commit()
+        return True, {
+            "dorm_id": dorm_id,
+            "dorm_name": dorm_name,
+            "user_id": user_id,
+            "name": member_dict.get("name") or f"User {user_id}",
+        }
+
+async def admin_remove_dorm_member(dorm_id: int, user_id: int) -> Tuple[bool, Dict[str, Any]]:
+    ok, info = await asyncio.to_thread(_admin_remove_dorm_member_sync, dorm_id, user_id)
+    if ok:
+        notify_dorm_change(dorm_id)
+    return ok, info
+
+def _admin_delete_standalone_user_sync(user_id: int) -> Tuple[bool, Dict[str, Any]]:
+    """Delete a DM-only user from users table when they do not belong to any dorm."""
+    with _get_connection() as conn:
+        cursor = conn.cursor()
+        cursor.execute("SELECT user_id, name FROM users WHERE user_id = ?", (user_id,))
+        row = cursor.fetchone()
+        if not row:
+            return False, {"error": "User not found."}
+        info = dict(row)
+        cursor.execute("SELECT 1 FROM dorm_members WHERE user_id = ? LIMIT 1", (user_id,))
+        if cursor.fetchone():
+            return False, {"error": "User still belongs to a dorm. Remove their dorm membership instead."}
+        cursor.execute("DELETE FROM ai_chat_history WHERE user_id = ?", (user_id,))
+        cursor.execute("DELETE FROM users WHERE user_id = ?", (user_id,))
+        conn.commit()
+        return True, {"user_id": user_id, "name": info.get("name") or f"User {user_id}"}
+
+async def admin_delete_standalone_user(user_id: int) -> Tuple[bool, Dict[str, Any]]:
+    return await asyncio.to_thread(_admin_delete_standalone_user_sync, user_id)
+
 def _update_dorm_status_sync(dorm_id: int, status: str) -> None:
     with _get_connection() as conn:
         conn.execute("UPDATE dorms SET status = ?, updated_at = CURRENT_TIMESTAMP WHERE dorm_id = ?", (status, dorm_id))

@@ -512,6 +512,28 @@ async def admin_delete_dorm(request: Request, dorm_id: int) -> Dict[str, Any]:
         "dorm_name": info.get("dorm_name") or f"Dorm {dorm_id}",
     }
 
+@app.delete("/api/admin/dorms/{dorm_id}/members/{user_id}", response_class=JSONResponse)
+async def admin_delete_dorm_member(request: Request, dorm_id: int, user_id: int) -> Dict[str, Any]:
+    """Remove a member from a dorm and reconcile dorm pairs/admin ownership."""
+    _check_same_origin(request)
+    _require_platform_admin(request)
+    ok, info = await db.admin_remove_dorm_member(dorm_id, user_id)
+    if not ok:
+        raise HTTPException(status_code=404, detail=info.get("error") or "Member not found.")
+    return {"ok": True, **info}
+
+@app.delete("/api/admin/users/{user_id}", response_class=JSONResponse)
+async def admin_delete_standalone_user(request: Request, user_id: int) -> Dict[str, Any]:
+    """Delete a DM-only user record when they do not belong to any dorm."""
+    _check_same_origin(request)
+    _require_platform_admin(request)
+    ok, info = await db.admin_delete_standalone_user(user_id)
+    if not ok:
+        detail = info.get("error") or "User not found."
+        status_code = 409 if "still belongs" in detail else 404
+        raise HTTPException(status_code=status_code, detail=detail)
+    return {"ok": True, **info}
+
 @app.get("/api/status", response_class=JSONResponse)
 async def get_system_status(request: Request) -> Dict[str, Any]:
     """Authenticated global system status and aggregated platform metrics."""
@@ -2715,6 +2737,29 @@ ADMIN_HTML = """<!DOCTYPE html>
       font-size: 11px;
     }
     .copy-code:hover { border-color: #52525b; }
+    .group-stack {
+      display: flex;
+      flex-direction: column;
+      gap: 14px;
+    }
+    .group-head {
+      display: flex;
+      flex-wrap: wrap;
+      align-items: center;
+      justify-content: space-between;
+      gap: 10px;
+      padding: 12px 16px;
+      background: #0d0d10;
+      border-bottom: 1px solid #27272a;
+    }
+    .group-title {
+      display: flex;
+      flex-wrap: wrap;
+      align-items: center;
+      gap: 8px;
+      font-size: 14px;
+      font-weight: 700;
+    }
     .wrap { max-width: 1120px; padding: 20px 16px 40px; }
     .card { padding: 12px 14px; }
     .value { font-size: 22px; }
@@ -3038,22 +3083,7 @@ ADMIN_HTML = """<!DOCTYPE html>
         </div>
       </section>
 
-      <section id="panel-members" class="section hidden">
-        <div class="table-wrap">
-          <table>
-            <thead>
-              <tr>
-                <th>User</th>
-                <th>Dorm</th>
-                <th>Role</th>
-                <th>DM &amp; Tsidat</th>
-                <th>Joined</th>
-              </tr>
-            </thead>
-            <tbody id="admin-users-body"></tbody>
-          </table>
-        </div>
-      </section>
+      <div id="panel-members" class="group-stack hidden"></div>
 
       <section id="panel-dm" class="section hidden">
         <div class="table-wrap">
@@ -3063,6 +3093,7 @@ ADMIN_HTML = """<!DOCTYPE html>
                 <th>User</th>
                 <th>DM Status</th>
                 <th>Last Seen</th>
+                <th>Actions</th>
               </tr>
             </thead>
             <tbody id="admin-standalone-body"></tbody>
@@ -3528,34 +3559,99 @@ ADMIN_HTML = """<!DOCTYPE html>
         }).join('');
       }
 
-      const usersBody = document.getElementById('admin-users-body');
+      const membersContainer = document.getElementById('panel-members');
       if (members.length === 0) {
-        usersBody.innerHTML = '<tr><td colspan="5" class="empty">No matching members.</td></tr>';
+        const emptyTitle = scopedDormLabel ? `No matching members in ${escapeHtml(scopedDormLabel)}.` : 'No matching members.';
+        membersContainer.innerHTML = `<section class="section"><div class="empty">${emptyTitle}</div></section>`;
       } else {
-        usersBody.innerHTML = members.map(m => {
-          const roleBadge = m.is_admin ? '<span class="badge b-warn">Admin</span>' : '<span class="badge b-muted">Member</span>';
-          const pairText = m.pair_number ? ` · P${m.pair_number}` : '';
-          const dmBadge = m.dm_connected ? '<span class="badge b-ok">DM OK</span>' : '<span class="badge b-err">No DM</span>';
-          const newBadge = m.is_new ? ' <span class="badge b-new">New</span>' : '';
-          return `<tr>
-            <td>
-              <div><strong>${escapeHtml(m.name)}</strong>${newBadge}</div>
-              <div class="muted">${m.username ? '@' + escapeHtml(m.username) + ' · ' : ''}${escapeHtml(m.user_id)}</div>
-            </td>
-            <td>
-              <div>${escapeHtml(m.dorm_name)}</div>
-              <div class="mono muted">${escapeHtml(m.dorm_code)}</div>
-            </td>
-            <td>${roleBadge}<span class="muted">${pairText}</span></td>
-            <td>${dmBadge} <span class="muted">· ${m.tsidat_balance} Tsidat</span></td>
-            <td class="muted">${formatShortTime(m.joined_at)}</td>
-          </tr>`;
+        const dormOrder = [];
+        const dormMap = new Map();
+        (adminData.dorms || []).forEach(d => {
+          dormMap.set(d.dorm_id, d);
+          dormOrder.push(d.dorm_id);
+        });
+
+        const grouped = new Map();
+        members.forEach(m => {
+          if (!grouped.has(m.dorm_id)) grouped.set(m.dorm_id, []);
+          grouped.get(m.dorm_id).push(m);
+        });
+
+        const orderedGroupIds = dormOrder.filter(id => grouped.has(id));
+        grouped.forEach((_, id) => {
+          if (!orderedGroupIds.includes(id)) orderedGroupIds.push(id);
+        });
+
+        membersContainer.innerHTML = orderedGroupIds.map(dId => {
+          const dorm = dormMap.get(dId);
+          const groupMembers = grouped.get(dId) || [];
+          groupMembers.sort((a, b) => (b.is_admin ? 1 : 0) - (a.is_admin ? 1 : 0));
+
+          const dName = dorm ? dorm.dorm_name : (groupMembers[0].dorm_name || `Dorm ${dId}`);
+          const dCode = dorm ? (dorm.dorm_code || '') : (groupMembers[0].dorm_code || '');
+          const dStatus = dorm ? dorm.status : (groupMembers[0].dorm_status || 'active');
+          const statusBadge = dStatus === 'active'
+            ? '<span class="badge b-ok">Active</span>'
+            : '<span class="badge b-warn">Setup</span>';
+          const safeCode = escapeHtml(dCode);
+          const portalUrl = `/?code=${encodeURIComponent(dCode)}`;
+          const dmConnectedCount = groupMembers.filter(x => x.dm_connected).length;
+
+          const rowsHtml = groupMembers.map(m => {
+            const roleBadge = m.is_admin ? '<span class="badge b-warn">Admin</span>' : '<span class="badge b-muted">Member</span>';
+            const pairText = m.pair_number ? ` · P${m.pair_number}` : '';
+            const dmBadge = m.dm_connected ? '<span class="badge b-ok">DM OK</span>' : '<span class="badge b-err">No DM</span>';
+            const newBadge = m.is_new ? ' <span class="badge b-new">New</span>' : '';
+            return `<tr>
+              <td>
+                <div><strong>${escapeHtml(m.name)}</strong>${newBadge}</div>
+                <div class="muted">${m.username ? '@' + escapeHtml(m.username) + ' · ' : ''}${escapeHtml(m.user_id)}</div>
+              </td>
+              <td>${roleBadge}<span class="muted">${pairText}</span></td>
+              <td>${dmBadge} <span class="muted">· ${m.tsidat_balance} Tsidat</span></td>
+              <td class="muted">${formatShortTime(m.joined_at)}</td>
+              <td>
+                <div class="row-actions">
+                  <button class="btn btn-xs btn-danger" onclick="runMemberAction(${m.dorm_id}, ${m.user_id})">Delete</button>
+                </div>
+              </td>
+            </tr>`;
+          }).join('');
+
+          return `<section class="section" style="margin-bottom:0;">
+            <div class="group-head">
+              <div class="group-title">
+                <span>${escapeHtml(dName)}</span>
+                ${statusBadge}
+                ${dCode ? `<button class="copy-code" onclick="copyDormCodeText('${safeCode}', this)" title="Copy dorm code">${safeCode}</button>` : ''}
+                <span class="muted">${groupMembers.length} member${groupMembers.length === 1 ? '' : 's'} · ${dmConnectedCount} DM</span>
+              </div>
+              <div class="row-actions">
+                ${dCode ? `<a class="btn btn-xs" href="${portalUrl}" target="_blank" rel="noopener">Open</a>` : ''}
+                <button class="btn btn-xs btn-danger" onclick="runDormAction(${dId}, 'delete')">Delete Dorm</button>
+              </div>
+            </div>
+            <div class="table-wrap">
+              <table>
+                <thead>
+                  <tr>
+                    <th>User</th>
+                    <th>Role</th>
+                    <th>DM &amp; Tsidat</th>
+                    <th>Joined</th>
+                    <th>Actions</th>
+                  </tr>
+                </thead>
+                <tbody>${rowsHtml}</tbody>
+              </table>
+            </div>
+          </section>`;
         }).join('');
       }
 
       const standaloneBody = document.getElementById('admin-standalone-body');
       if (standalone.length === 0) {
-        standaloneBody.innerHTML = '<tr><td colspan="3" class="empty">No DM-only users.</td></tr>';
+        standaloneBody.innerHTML = '<tr><td colspan="4" class="empty">No DM-only users.</td></tr>';
       } else {
         standaloneBody.innerHTML = standalone.map(u => {
           const dmBadge = u.dm_connected ? '<span class="badge b-ok">DM OK</span>' : '<span class="badge b-muted">Seen</span>';
@@ -3566,8 +3662,52 @@ ADMIN_HTML = """<!DOCTYPE html>
             </td>
             <td>${dmBadge}</td>
             <td class="muted">${formatShortTime(u.updated_at)}</td>
+            <td>
+              <div class="row-actions">
+                <button class="btn btn-xs btn-danger" onclick="runStandaloneUserDelete(${u.user_id})">Delete</button>
+              </div>
+            </td>
           </tr>`;
         }).join('');
+      }
+    }
+
+    async function runMemberAction(dormId, userId) {
+      const member = (adminData && adminData.memberships || []).find(m => m.dorm_id === dormId && m.user_id === userId);
+      const userLabel = member ? member.name : `User ${userId}`;
+      const dormLabel = member ? member.dorm_name : `Dorm ${dormId}`;
+      if (!confirm(`Remove ${userLabel} from ${dormLabel}?`)) return;
+
+      try {
+        const res = await fetch(`/api/admin/dorms/${dormId}/members/${userId}`, {
+          method: 'DELETE',
+          credentials: 'same-origin',
+        });
+        const payload = await res.json();
+        if (!res.ok) throw new Error(payload.detail || 'Could not remove member.');
+        showAdminToast(`Removed ${payload.name || userLabel} from ${payload.dorm_name || dormLabel}.`);
+        await refreshAdminConsole();
+      } catch (err) {
+        showAdminToast(err.message || 'Member removal failed.', true);
+      }
+    }
+
+    async function runStandaloneUserDelete(userId) {
+      const user = (adminData && adminData.standalone_users || []).find(u => u.user_id === userId);
+      const userLabel = user ? user.name : `User ${userId}`;
+      if (!confirm(`Delete DM-only user ${userLabel}?`)) return;
+
+      try {
+        const res = await fetch(`/api/admin/users/${userId}`, {
+          method: 'DELETE',
+          credentials: 'same-origin',
+        });
+        const payload = await res.json();
+        if (!res.ok) throw new Error(payload.detail || 'Could not delete user.');
+        showAdminToast(`Deleted user ${payload.name || userLabel}.`);
+        await refreshAdminConsole();
+      } catch (err) {
+        showAdminToast(err.message || 'User deletion failed.', true);
       }
     }
 
