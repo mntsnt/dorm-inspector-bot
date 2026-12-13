@@ -447,5 +447,73 @@ class TestMultiDormPlatform(unittest.IsolatedAsyncioTestCase):
         self.assertIn("already set up and active", reply)
         self.assertNotIn("Send `/setup`", reply)
 
+    async def test_mintesnot_dorm_resolves_in_dm_even_with_duplicate_or_test_dorm(self):
+        """Mintesnot's dorm continues working in DM even if a duplicate/test dorm row also exists."""
+        from handlers.commands import status_command
+
+        await db.seed_default_dorm()
+        primary_dorm_id = -1002378440774
+        mintesnot_uid = 6163528558
+        nahom_uid = 1758752115
+
+        # Simulate a stale/extra active dorm row containing Mintesnot or legacy variant -2378440774
+        dup_dorm_id = -100888777666
+        await db.create_or_update_dorm(dup_dorm_id, mintesnot_uid, "Test Extra Dorm", start_date="2026-12-21", status="active")
+        with db._get_connection() as conn:
+            conn.execute(
+                "INSERT INTO dorm_members (dorm_id, user_id, name, chat_id, is_admin) VALUES (?, ?, ?, ?, ?)",
+                (dup_dorm_id, mintesnot_uid, "Mintesnot", mintesnot_uid, 1),
+            )
+            conn.execute(
+                "INSERT INTO dorm_members (dorm_id, user_id, name, chat_id, is_admin) VALUES (?, ?, ?, ?, ?)",
+                (dup_dorm_id, nahom_uid, "Nahom", nahom_uid, 0),
+            )
+            conn.commit()
+        await db.set_dorm_pairs(dup_dorm_id, [(mintesnot_uid, nahom_uid)])
+
+        # Also verify init_db cleans up legacy -2378440774 duplicate if present
+        with db._get_connection() as conn:
+            conn.execute(
+                "INSERT INTO dorms (dorm_id, admin_id, dorm_name, start_date, status) VALUES (?, ?, ?, ?, 'active')",
+                (-2378440774, mintesnot_uid, "Dorm Cleaning Schedule", "2026-11-23"),
+            )
+            conn.execute(
+                "INSERT INTO dorm_members (dorm_id, user_id, name, chat_id, is_admin) VALUES (?, ?, ?, ?, ?)",
+                (-2378440774, mintesnot_uid, "Mintesnot", mintesnot_uid, 1),
+            )
+            conn.commit()
+        await db.init_db()
+        legacy_row = await db.get_dorm(-2378440774)
+        self.assertEqual(legacy_row["dorm_id"], primary_dorm_id)
+
+        # Even with GROUP_ID=0 / DEFAULT_GROUP_ID=0 on cloud, Mintesnot's DM opens his real dorm cleanly
+        update = MagicMock()
+        update.effective_chat.type = "private"
+        update.effective_chat.id = mintesnot_uid
+        update.effective_user.id = mintesnot_uid
+        update.effective_user.first_name = "Mintesnot"
+        update.effective_user.username = "mintesnot"
+        update.effective_message.reply_text = AsyncMock()
+        update.effective_message.reply_photo = AsyncMock()
+        context = MagicMock()
+        context.args = []
+        context.user_data = {}
+
+        with patch.object(config, "DEFAULT_GROUP_ID", 0), patch.object(config, "GROUP_ID", 0):
+            await start_command(update, context)
+            replies = [c[0][0] for c in update.effective_message.reply_text.call_args_list if c[0]]
+            self.assertFalse(any("registered in multiple dorms" in r for r in replies))
+            self.assertTrue(any("Dorm Cleaning Schedule" in r for r in replies))
+
+            status_update = MagicMock()
+            status_update.effective_chat.type = "private"
+            status_update.effective_chat.id = mintesnot_uid
+            status_update.effective_user.id = mintesnot_uid
+            status_update.effective_message.reply_text = AsyncMock()
+            await status_command(status_update, context)
+            status_reply = status_update.effective_message.reply_text.call_args[0][0]
+            self.assertIn("Dorm Cleaning Schedule", status_reply)
+            self.assertEqual(await db.resolve_dorm_for_user(mintesnot_uid), primary_dorm_id)
+
 if __name__ == "__main__":
     unittest.main()

@@ -577,6 +577,16 @@ def _init_db_sync(db_path: Optional[Path] = None) -> None:
         cursor.execute("UPDATE users SET chat_id = NULL WHERE chat_id <= 0;")
         cursor.execute("UPDATE dorm_members SET chat_id = NULL WHERE chat_id <= 0;")
 
+        # Clean up legacy variant duplicate rows when canonical supergroup -1002378440774 exists
+        cursor.execute("SELECT dorm_id FROM dorms WHERE dorm_id = -1002378440774 AND status = 'active'")
+        if cursor.fetchone():
+            for legacy_dup in (-2378440774, 2378440774, 0):
+                cursor.execute("SELECT dorm_id FROM dorms WHERE dorm_id = ?", (legacy_dup,))
+                if cursor.fetchone():
+                    cursor.execute("DELETE FROM dorm_members WHERE dorm_id = ?", (legacy_dup,))
+                    cursor.execute("DELETE FROM dorm_pairs WHERE dorm_id = ?", (legacy_dup,))
+                    cursor.execute("UPDATE dorms SET status = 'inactive', updated_at = CURRENT_TIMESTAMP WHERE dorm_id = ?", (legacy_dup,))
+
         conn.commit()
     engine_label = "PostgreSQL" if (db_path is None and is_postgres()) else str(target_path)
     logger.info("Database schema initialized and verified successfully (%s)", engine_label)
@@ -745,9 +755,16 @@ async def set_dorm_code(dorm_id: int, new_code: str) -> Tuple[bool, str]:
 
 def _get_dorm_sync(dorm_id: int) -> Optional[Dict[str, Any]]:
     default_gid = getattr(config, "DEFAULT_GROUP_ID", -1002378440774)
+    canonical_gid = default_gid or getattr(config, "GROUP_ID", 0) or -1002378440774
+    legacy_variants = (-2378440774, 2378440774, 0)
     group_variants = (default_gid, getattr(config, "GROUP_ID", 0), 0, -2378440774, 2378440774)
     with _get_connection() as conn:
         cursor = conn.cursor()
+        if dorm_id in legacy_variants:
+            cursor.execute("SELECT * FROM dorms WHERE dorm_id = ? AND status = 'active'", (canonical_gid,))
+            canonical_row = cursor.fetchone()
+            if canonical_row:
+                return dict(canonical_row)
         cursor.execute("SELECT * FROM dorms WHERE dorm_id = ?", (dorm_id,))
         row = cursor.fetchone()
         if row:
@@ -758,7 +775,7 @@ def _get_dorm_sync(dorm_id: int) -> Optional[Dict[str, Any]]:
             row = cursor.fetchone()
             if row:
                 return dict(row)
-            cursor.execute("SELECT * FROM dorms WHERE dorm_id = ?", (default_gid,))
+            cursor.execute("SELECT * FROM dorms WHERE dorm_id = ?", (canonical_gid,))
             row = cursor.fetchone()
             if row:
                 return dict(row)
@@ -1585,7 +1602,7 @@ async def get_dorm_member_by_name(dorm_id: Optional[int], name: str) -> Optional
     return await asyncio.to_thread(_get_dorm_member_by_name_sync, resolved_id, name)
 
 def _get_user_dorms_sync(user_id: int, include_setup: bool = False) -> List[Dict[str, Any]]:
-    default_gid = getattr(config, "DEFAULT_GROUP_ID", -1002378440774)
+    default_gid = getattr(config, "DEFAULT_GROUP_ID", 0) or getattr(config, "GROUP_ID", 0) or -1002378440774
     status_clause = "d.status IN ('active', 'setup')" if include_setup else "d.status = 'active'"
     with _get_connection() as conn:
         cursor = conn.cursor()
@@ -1602,6 +1619,33 @@ def _get_user_dorms_sync(user_id: int, include_setup: bool = False) -> List[Dict
 
 async def get_user_dorms(user_id: int, include_setup: bool = False) -> List[Dict[str, Any]]:
     return await asyncio.to_thread(_get_user_dorms_sync, user_id, include_setup)
+
+async def resolve_dorm_for_user(user_id: int) -> Optional[int]:
+    """Return the user's primary active dorm_id, or None when unresolved."""
+    user_dorms = await get_user_dorms(user_id)
+    if not user_dorms:
+        return None
+    if len(user_dorms) == 1:
+        return user_dorms[0]["dorm_id"]
+    primary_ids = {gid for gid in (getattr(config, "DEFAULT_GROUP_ID", 0), getattr(config, "GROUP_ID", 0), -1002378440774) if gid}
+    for d in user_dorms:
+        if d["dorm_id"] in primary_ids:
+            return d["dorm_id"]
+    scheduled = [d for d in user_dorms if await get_dorm_pairs(d["dorm_id"])]
+    if len(scheduled) == 1:
+        return scheduled[0]["dorm_id"]
+    mintesnot_candidates = []
+    for d in (scheduled or user_dorms):
+        members = await get_dorm_members(d["dorm_id"])
+        if d.get("dorm_name") == "Dorm Cleaning Schedule" or any(
+            m.get("user_id") == 6163528558 or (m.get("name") or "").strip().lower() == "mintesnot"
+            for m in members
+        ):
+            mintesnot_candidates.append((len(members), d["dorm_id"]))
+    if mintesnot_candidates:
+        mintesnot_candidates.sort(key=lambda item: (-item[0], item[1]))
+        return mintesnot_candidates[0][1]
+    return None
 
 # ---------------------------------------------------------------------------
 # Pairs Management Operations

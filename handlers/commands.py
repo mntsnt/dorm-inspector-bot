@@ -112,17 +112,22 @@ async def reject_non_member(update: Update) -> None:
     )
 
 async def _resolve_user_dorm(user_id: int) -> Optional[Dict[str, Any]]:
-    """Resolve a private-chat dorm only when membership or active duty identifies it unambiguously."""
+    """Resolve a private-chat dorm only when membership, duty, or primary dorm identity is clear."""
     user_dorms = await db.get_user_dorms(user_id)
     if user_dorms:
         if len(user_dorms) > 1:
             from scheduler import get_dorm_week_info
             cleaner_dorms = []
             approver_dorms = []
+            scheduled_dorms = []
+            dorm_members_cache: Dict[int, List[Dict[str, Any]]] = {}
             for d in user_dorms:
                 d_id = d["dorm_id"]
                 pairs = await db.get_dorm_pairs(d_id)
                 members = await db.get_dorm_members(d_id)
+                dorm_members_cache[d_id] = members
+                if pairs:
+                    scheduled_dorms.append(d)
                 m_map = {m["user_id"]: m["name"] for m in members}
                 w_info = get_dorm_week_info(d, pairs, m_map)
                 if not w_info or w_info.week_number < 1:
@@ -141,6 +146,38 @@ async def _resolve_user_dorm(user_id: int) -> Optional[Dict[str, Any]]:
                 return cleaner_dorms[0]
             if not cleaner_dorms and len(approver_dorms) == 1:
                 return approver_dorms[0]
+            if len(scheduled_dorms) == 1:
+                return scheduled_dorms[0]
+
+            candidates = scheduled_dorms or user_dorms
+            primary_ids = {
+                gid for gid in (
+                    getattr(config, "DEFAULT_GROUP_ID", 0),
+                    getattr(config, "GROUP_ID", 0),
+                    -1002378440774,
+                )
+                if gid
+            }
+            for d in candidates:
+                if d["dorm_id"] in primary_ids:
+                    return d
+
+            mintesnot_dorms = []
+            for d in candidates:
+                members = dorm_members_cache.get(d["dorm_id"], [])
+                has_mintesnot = any(
+                    m.get("user_id") == 6163528558
+                    or (m.get("name") or "").strip().lower() == "mintesnot"
+                    for m in members
+                )
+                if has_mintesnot or d.get("dorm_name") == "Dorm Cleaning Schedule":
+                    mintesnot_dorms.append((len(members), d["dorm_id"], d))
+            if len(mintesnot_dorms) == 1:
+                return mintesnot_dorms[0][2]
+            if len(mintesnot_dorms) > 1:
+                # Prefer the largest / original established Mintesnot dorm
+                mintesnot_dorms.sort(key=lambda item: (-item[0], item[1]))
+                return mintesnot_dorms[0][2]
             return None
         return user_dorms[0]
     default_gid = getattr(config, "DEFAULT_GROUP_ID", -1002378440774)
