@@ -473,6 +473,8 @@ class TestWebStatusDashboard(unittest.IsolatedAsyncioTestCase):
         self.assertIn("text/html", admin_page.headers.get("content-type", ""))
         self.assertIn("no-store", admin_page.headers.get("cache-control", ""))
         self.assertIn("Dorm Inspector · Admin Console", admin_page.text)
+        self.assertIn('id="admin-key-form" class="auth-box "', admin_page.text)
+        self.assertNotIn("__ADMIN_KEY_", admin_page.text)
         self.assertNotIn("Abay Block 9", admin_page.text)
         self.assertNotIn("SoloStarter", admin_page.text)
         self.assertNotIn(secret_ai_key, admin_page.text)

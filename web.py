@@ -3001,10 +3001,10 @@ ADMIN_HTML = """<!DOCTYPE html>
         <div id="admin-telegram-widget"></div>
       </div>
 
-      <form id="admin-key-form" class="auth-box hidden" onsubmit="submitAdminKey(event)">
-        <label class="auth-label" id="admin-key-label" for="admin-key-input">Admin Access Key</label>
+      <form id="admin-key-form" class="auth-box __ADMIN_KEY_FORM_CLASS__" onsubmit="submitAdminKey(event)">
+        <label class="auth-label" id="admin-key-label" for="admin-key-input">__ADMIN_KEY_LABEL__</label>
         <div class="input-row">
-          <input id="admin-key-input" type="password" autocomplete="off" placeholder="Enter WEB_ADMIN_KEY" required>
+          <input id="admin-key-input" type="password" autocomplete="off" placeholder="__ADMIN_KEY_PLACEHOLDER__" required>
           <button type="submit" class="btn btn-primary">Unlock</button>
         </div>
       </form>
@@ -3833,9 +3833,6 @@ ADMIN_HTML = """<!DOCTYPE html>
           }
         }
 
-        if (state.telegram_login_enabled) {
-          await mountAdminTelegramWidget();
-        }
         const keyLabel = document.getElementById('admin-key-label');
         const keyInput = document.getElementById('admin-key-input');
         if (state.admin_key_enabled) {
@@ -3849,6 +3846,9 @@ ADMIN_HTML = """<!DOCTYPE html>
           keyForm.classList.remove('hidden');
         } else {
           keyForm.classList.add('hidden');
+        }
+        if (state.telegram_login_enabled) {
+          mountAdminTelegramWidget();
         }
       } catch (err) {
         gate.classList.remove('hidden');
@@ -3866,7 +3866,26 @@ ADMIN_HTML = """<!DOCTYPE html>
 @app.get("/admin", response_class=HTMLResponse)
 async def serve_admin_console() -> HTMLResponse:
     """Serve the gated platform administrator console HTML shell."""
-    return HTMLResponse(ADMIN_HTML, headers={"Cache-Control": "no-store"})
+    secret, source = _admin_access_key_and_source()
+    if secret:
+        form_class = ""
+        if source == "bot_token":
+            key_label = "Telegram Bot Token (WEB_ADMIN_KEY is not set on this server)"
+            key_placeholder = "Paste your Bot Token from @BotFather"
+        else:
+            key_label = "Admin Access Key"
+            key_placeholder = "Enter WEB_ADMIN_KEY"
+    else:
+        form_class = "hidden"
+        key_label = "Admin Access Key"
+        key_placeholder = "Enter WEB_ADMIN_KEY"
+    html = (
+        ADMIN_HTML
+        .replace("__ADMIN_KEY_FORM_CLASS__", form_class)
+        .replace("__ADMIN_KEY_LABEL__", key_label)
+        .replace("__ADMIN_KEY_PLACEHOLDER__", key_placeholder)
+    )
+    return HTMLResponse(html, headers={"Cache-Control": "no-store"})
 
 @app.get("/status", response_class=HTMLResponse)
 @app.get("/bot-status", response_class=HTMLResponse)
