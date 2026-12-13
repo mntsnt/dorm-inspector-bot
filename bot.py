@@ -123,7 +123,10 @@ async def post_init(application: Application) -> None:
         logger.warning("Could not fetch bot information in post_init: %s", e)
 
     # Automatically seed the default dorm so it is always active
-    await db.seed_default_dorm()
+    try:
+        await db.seed_default_dorm()
+    except Exception as exc:
+        logger.warning("Default dorm seeding skipped on startup due to error: %s", exc)
     logger.info("Default Dorm Group ID: %s (Topic ID: %s)", config.GROUP_ID, config.TOPIC_ID if config.TOPIC_ID is not None else "None/General")
     logger.info("Default Admin User ID: %s", config.ADMIN_ID)
 

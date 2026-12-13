@@ -2965,8 +2965,23 @@ def _seed_default_dorm_sync() -> None:
 
         # Weekly records are created dynamically; do not seed tenant-specific identities or results.
 
-        # Update legacy records in weeks and fines to have group_id
+        # Update legacy records in weeks and fines to have group_id (skip duplicates safely)
+        conn.execute(
+            "DELETE FROM weeks WHERE dorm_id = 0 AND week_start IN (SELECT week_start FROM weeks WHERE dorm_id = ?)",
+            (group_id,),
+        )
         conn.execute("UPDATE weeks SET dorm_id = ? WHERE dorm_id = 0", (group_id,))
+        conn.execute(
+            """
+            DELETE FROM fines
+            WHERE dorm_id = 0
+              AND EXISTS (
+                  SELECT 1 FROM fines f2
+                  WHERE f2.dorm_id = ? AND f2.week_start = fines.week_start AND f2.user_id = fines.user_id
+              )
+            """,
+            (group_id,),
+        )
         conn.execute("UPDATE fines SET dorm_id = ? WHERE dorm_id = 0", (group_id,))
 
         conn.commit()

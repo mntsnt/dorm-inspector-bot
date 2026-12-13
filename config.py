@@ -257,7 +257,9 @@ else:
 try:
     START_DATE_OBJ = datetime.datetime.strptime(START_DATE_STR, "%Y-%m-%d").date()
 except ValueError:
-    sys.exit(f"CRITICAL ERROR: START_DATE must be in YYYY-MM-DD format, got: {START_DATE_STR}")
+    logger.warning("Invalid START_DATE '%s'; falling back to %s.", START_DATE_STR, DEFAULT_START_DATE)
+    START_DATE_STR = DEFAULT_START_DATE
+    START_DATE_OBJ = datetime.datetime.strptime(START_DATE_STR, "%Y-%m-%d").date()
 
 # Determine the base Monday for weekly rotation calculations.
 # If START_DATE is already a Monday (e.g. Monday Nov 23, 2026), that is the base Monday.
@@ -274,13 +276,18 @@ CHECK_DAY = os.getenv("CHECK_DAY", "fri").strip().lower()
 CHECK_TIME_STR = os.getenv("CHECK_TIME", "20:00").strip()
 
 try:
-    FINE_TOTAL = int(os.getenv("FINE_TOTAL", "100"))
+    _raw_fine = os.getenv("FINE_TOTAL", "100").strip().strip('"').strip("'")
+    FINE_TOTAL = int(_raw_fine) if _raw_fine else 100
 except ValueError:
     FINE_TOTAL = 100
 
 FINE_EACH = FINE_TOTAL // 2
 
-DEFAULT_CLEANERS_PER_WEEK = int(os.getenv("CLEANERS_PER_WEEK", "2"))
+try:
+    _raw_cpw = os.getenv("CLEANERS_PER_WEEK", "2").strip().strip('"').strip("'")
+    DEFAULT_CLEANERS_PER_WEEK = int(_raw_cpw) if _raw_cpw else 2
+except ValueError:
+    DEFAULT_CLEANERS_PER_WEEK = 2
 
 _raw_dash = os.getenv("DASHBOARD_URL", "https://inspector.app.aletcloud.com").rstrip("/")
 if "dorm-inspector-bot" in _raw_dash or not _raw_dash.startswith("http"):
@@ -294,9 +301,9 @@ def get_dorm_dashboard_url(dorm_code: Optional[str]) -> Optional[str]:
         return None
     return f"{DASHBOARD_URL}/?{urlencode({'code': code})}"
 
-DB_PATH = BASE_DIR / os.getenv("DB_NAME", "dorm_inspector.db")
+DB_PATH = BASE_DIR / (os.getenv("DB_NAME", "dorm_inspector.db").strip() or "dorm_inspector.db")
 DATABASE_URL = os.getenv("DATABASE_URL", "").strip().strip('"').strip("'")
-WEB_ADMIN_KEY = os.getenv("WEB_ADMIN_KEY", "").strip()
+WEB_ADMIN_KEY = os.getenv("WEB_ADMIN_KEY", "").strip().strip('"').strip("'")
 
 # Helper map for weekday names to Python weekday index (0=Monday, 6=Sunday)
 DAY_MAP_PYTHON = {
@@ -320,15 +327,21 @@ DAY_MAP_PTB = {
     "sat": 6, "saturday": 6,
 }
 
-def parse_time(time_str: str) -> datetime.time:
+def parse_time(time_str: str, default: tuple[int, int] = (8, 0)) -> datetime.time:
     """Parse HH:MM string to datetime.time with Africa/Addis_Ababa timezone."""
-    parts = time_str.split(":")
-    hour = int(parts[0])
-    minute = int(parts[1]) if len(parts) > 1 else 0
-    return datetime.time(hour=hour, minute=minute, tzinfo=TIMEZONE)
+    clean = (time_str or "").strip().strip('"').strip("'")
+    if not clean:
+        return datetime.time(hour=default[0], minute=default[1], tzinfo=TIMEZONE)
+    try:
+        parts = clean.split(":")
+        hour = int(parts[0])
+        minute = int(parts[1]) if len(parts) > 1 else 0
+        return datetime.time(hour=hour, minute=minute, tzinfo=TIMEZONE)
+    except (ValueError, IndexError):
+        return datetime.time(hour=default[0], minute=default[1], tzinfo=TIMEZONE)
 
-ANNOUNCE_TIME = parse_time(ANNOUNCE_TIME_STR)
-CHECK_TIME = parse_time(CHECK_TIME_STR)
+ANNOUNCE_TIME = parse_time(ANNOUNCE_TIME_STR, default=(8, 0))
+CHECK_TIME = parse_time(CHECK_TIME_STR, default=(20, 0))
 
 # ---------------------------------------------------------------------------
 # Rotation Logic
