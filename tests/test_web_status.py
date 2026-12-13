@@ -553,11 +553,12 @@ class TestWebStatusDashboard(unittest.IsolatedAsyncioTestCase):
                 json={"access_key": "wrong-token"},
             )
             self.assertEqual(bad_fallback.status_code, 401)
+            self.assertIn("Bot Token", bad_fallback.json()["detail"])
 
             good_fallback = await self.client.post(
                 "/api/admin/login",
                 headers={"Origin": "http://test"},
-                json={"access_key": "FallbackBotToken:ABC"},
+                json={"access_key": ' "FallbackBotToken:ABC" '},
             )
             self.assertEqual(good_fallback.status_code, 200)
             fallback_cookie = good_fallback.cookies.get(web.ADMIN_AUTH_COOKIE_NAME)

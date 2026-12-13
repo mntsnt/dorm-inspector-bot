@@ -390,12 +390,22 @@ async def get_admin_session_state(request: Request) -> Dict[str, Any]:
 async def admin_key_login(request: Request, payload: AdminKeyLoginRequest) -> JSONResponse:
     """Authenticate platform admin via WEB_ADMIN_KEY (or BOT_TOKEN fallback when WEB_ADMIN_KEY is unset)."""
     _check_same_origin(request)
-    expected, _ = _admin_access_key_and_source()
+    expected, source = _admin_access_key_and_source()
     if not expected:
         raise HTTPException(status_code=503, detail="Admin access key login is not enabled.")
-    provided = (payload.access_key or "").strip()
+    provided = (payload.access_key or "").strip().strip('"').strip("'").strip("`")
+    if source == "bot_token" and provided.lower().startswith("bot") and ":" in provided[3:]:
+        # Support tokens accidentally copied with a URL 'bot' prefix (e.g. bot123456:ABC...)
+        provided = provided[3:]
     if not hmac.compare_digest(provided.encode("utf-8"), expected.encode("utf-8")):
-        raise HTTPException(status_code=401, detail="Invalid admin access key.")
+        if source == "bot_token":
+            bot_user = getattr(config, "BOT_USERNAME", "")
+            bot_hint = f"@{bot_user} " if bot_user else ""
+            raise HTTPException(
+                status_code=401,
+                detail=f"Invalid Bot Token. WEB_ADMIN_KEY is not set on this web server, so enter the Telegram Bot Token for {bot_hint}from @BotFather.",
+            )
+        raise HTTPException(status_code=401, detail="Invalid WEB_ADMIN_KEY.")
 
     expires_at = int(time.time()) + DASHBOARD_SESSION_SECONDS
     response = JSONResponse({"authenticated": True, "is_admin": True, "auth_method": "admin_key"})
@@ -2791,7 +2801,7 @@ ADMIN_HTML = """<!DOCTYPE html>
       <form id="admin-key-form" class="auth-box hidden" onsubmit="submitAdminKey(event)">
         <label class="auth-label" id="admin-key-label" for="admin-key-input">Admin Access Key</label>
         <div class="input-row">
-          <input id="admin-key-input" type="password" autocomplete="current-password" placeholder="Enter WEB_ADMIN_KEY" required>
+          <input id="admin-key-input" type="password" autocomplete="off" placeholder="Enter WEB_ADMIN_KEY" required>
           <button type="submit" class="btn btn-primary">Unlock</button>
         </div>
       </form>
@@ -3279,9 +3289,9 @@ ADMIN_HTML = """<!DOCTYPE html>
 """
 
 @app.get("/admin", response_class=HTMLResponse)
-async def serve_admin_console() -> str:
+async def serve_admin_console() -> HTMLResponse:
     """Serve the gated platform administrator console HTML shell."""
-    return ADMIN_HTML
+    return HTMLResponse(ADMIN_HTML, headers={"Cache-Control": "no-store"})
 
 @app.get("/status", response_class=HTMLResponse)
 @app.get("/bot-status", response_class=HTMLResponse)
