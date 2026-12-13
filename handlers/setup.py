@@ -52,6 +52,19 @@ async def new_chat_members_handler(update: Update, context: ContextTypes.DEFAULT
     chat = update.effective_chat
     thread_id = msg.message_thread_id
 
+    existing_dorm = await db.get_dorm(chat.id)
+    if existing_dorm and existing_dorm.get("status") == "active":
+        await context.bot.send_message(
+            chat_id=chat.id,
+            message_thread_id=thread_id or existing_dorm.get("topic_id"),
+            text=(
+                f"👋 **{existing_dorm['dorm_name']}** cleaning schedule is already active!\n\n"
+                "Use /status to view duty, or /schedule to see upcoming pairs."
+            ),
+            parse_mode=ParseMode.MARKDOWN
+        )
+        return
+
     if chat.id == getattr(config, "DEFAULT_GROUP_ID", -1002378440774):
         greeting = (
             "👋 **Hi everyone! I am Dorm Inspector Bot.**\n\n"

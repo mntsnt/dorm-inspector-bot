@@ -383,5 +383,69 @@ class TestMultiDormPlatform(unittest.IsolatedAsyncioTestCase):
         self.assertIn("Gondar Block 2", reply)
         self.assertIn("setup mode", reply)
 
+    async def test_active_dorm_existing_member_start_skips_first_time_onboarding(self):
+        """Existing connected members of any active dorm never get re-prompted as first-time joiners."""
+        dorm_id = -100333222111
+        u1, u2 = 331001, 331002
+        await db.create_or_update_dorm(dorm_id, u1, "Ras Dashen", "2026-12-07", status="active")
+        await db.add_dorm_member(dorm_id, u1, "Samuel", chat_id=u1, is_admin=1)
+        await db.add_dorm_member(dorm_id, u2, "Dawit", chat_id=u2)
+        await db.set_dorm_pairs(dorm_id, [(u1, u2)])
+
+        update = MagicMock()
+        update.effective_chat.type = "private"
+        update.effective_chat.id = u2
+        update.effective_user.id = u2
+        update.effective_user.first_name = "Dawit"
+        update.effective_user.username = "dawit"
+        update.effective_message.reply_text = AsyncMock()
+        update.effective_message.reply_photo = AsyncMock()
+
+        context = MagicMock()
+        context.args = []
+        context.user_data = {}
+        context.bot.send_message = AsyncMock()
+        context.bot.send_photo = AsyncMock()
+
+        # Simulate cloud deployment with unset DEFAULT_GROUP_ID/GROUP_ID and empty members.json
+        with patch.object(config, "DEFAULT_GROUP_ID", 0), patch.object(config, "GROUP_ID", 0), patch.object(config, "MEMBERS_BY_ID", {}):
+            await start_command(update, context)
+
+        self.assertNotIn("awaiting_name", context.user_data)
+        self.assertFalse(update.effective_message.reply_photo.called)
+        self.assertFalse(context.bot.send_message.called)
+        self.assertFalse(context.bot.send_photo.called)
+        replies = [c[0][0] for c in update.effective_message.reply_text.call_args_list if c[0]]
+        for text in replies:
+            self.assertNotIn("What is your name?", text)
+            self.assertNotIn("Currently your name is listed as", text)
+
+    async def test_group_start_in_active_dorm_never_tells_unlinked_roommate_to_setup(self):
+        """An unlinked user running /start inside an already-active dorm group is not told to run /setup."""
+        dorm_id = -100333222999
+        admin_id = 339001
+        unlinked_uid = 339099
+        await db.create_or_update_dorm(dorm_id, admin_id, "Blue Nile Dorm", "2026-12-07", status="active")
+        await db.add_dorm_member(dorm_id, admin_id, "AdminOne", chat_id=admin_id, is_admin=1)
+
+        update = MagicMock()
+        update.effective_chat.type = "supergroup"
+        update.effective_chat.id = dorm_id
+        update.effective_user.id = unlinked_uid
+        update.effective_user.first_name = "Roommate"
+        update.effective_user.username = None
+        update.effective_message.reply_text = AsyncMock()
+
+        context = MagicMock()
+        context.args = []
+        context.user_data = {}
+
+        await start_command(update, context)
+        self.assertTrue(update.effective_message.reply_text.called)
+        reply = update.effective_message.reply_text.call_args[0][0]
+        self.assertIn("Blue Nile Dorm", reply)
+        self.assertIn("already set up and active", reply)
+        self.assertNotIn("Send `/setup`", reply)
+
 if __name__ == "__main__":
     unittest.main()

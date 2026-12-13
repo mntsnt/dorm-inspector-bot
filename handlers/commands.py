@@ -68,12 +68,32 @@ async def reject_non_member(update: Update) -> None:
     if not msg:
         return
     user = update.effective_user
+    chat = update.effective_chat
+    if chat and chat.type in ("group", "supergroup"):
+        group_dorm = await db.get_dorm(chat.id)
+        if group_dorm:
+            d_name = group_dorm.get("dorm_name") or "this dorm"
+            if d_name == "__DORM_NAME_PENDING__":
+                d_name = "this dorm"
+            if group_dorm.get("status") == "active":
+                await msg.reply_text(
+                    f"👋 **{d_name}** is already set up and active!\n\n"
+                    "Message me in DM with your dorm invite link or ask your dorm admin for the link so I can send your duty updates privately.",
+                    parse_mode=ParseMode.MARKDOWN
+                )
+            else:
+                await msg.reply_text(
+                    f"⏳ **{d_name}** is currently in **setup mode**.\n\n"
+                    "Ask the dorm admin to open `/setup` and finish launching the roster.",
+                    parse_mode=ParseMode.MARKDOWN
+                )
+            return
     if user:
         pending_dorms = await db.get_user_dorms(user.id, include_setup=True)
         setup_dorm = next((d for d in pending_dorms if d.get("status") == "setup"), None)
         if setup_dorm:
             d_name = setup_dorm.get("dorm_name") or "Your Dorm"
-            if d_name == "__pending_dorm_name__":
+            if d_name in ("__pending_dorm_name__", "__DORM_NAME_PENDING__"):
                 d_name = "Your Dorm"
             await msg.reply_text(
                 f"⏳ **{d_name}** is registered and currently in **setup mode**.\n\n"
@@ -849,8 +869,15 @@ async def start_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -> N
                     or config.is_member(user.id)
                 )
                 name_confirmed = await db.get_setting(f"name_confirmed_{user.id}")
+                is_active_existing = bool(
+                    existing_member
+                    and dorm.get("status") == "active"
+                    and existing_member.get("chat_id")
+                    and existing_member.get("chat_id") > 0
+                    and context.user_data.get("awaiting_name") != dorm["dorm_id"]
+                )
 
-                if is_our_dorm or name_confirmed:
+                if is_our_dorm or name_confirmed or is_active_existing:
                     context.user_data.pop("awaiting_name", None)
                     welcome_dm = (
                         f"🎉 **{'Welcome back to' if existing_member else 'Welcome to'} {dorm['dorm_name']}!**\n\n"
@@ -925,10 +952,12 @@ async def start_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -> N
             return
         dorm_id = target_dorm["dorm_id"]
 
-        # Look up member name from DB
+        # Look up member name and prior DM connection state from DB
         db_member = await db.get_dorm_member(dorm_id, user.id)
         if db_member:
             member_name = db_member["name"]
+        prior_chat_id = (db_member or {}).get("chat_id") or await db.get_user_chat_id(user.id)
+        was_already_connected = bool(prior_chat_id and prior_chat_id > 0)
 
         await db.upsert_user(
             user_id=user.id,
@@ -940,7 +969,8 @@ async def start_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -> N
         connected_count, total_count, connected_members, pending_members = await db.get_connection_status(dorm_id)
         conn_str = f"{connected_count}/{total_count}"
 
-        # If all members are connected, celebrate in group
+        # Celebrate "all roommates connected" only when a newly connected member completes the roster
+        should_announce_all = (not was_already_connected) or (target_dorm.get("status") == "setup")
         expected_members = target_dorm.get("expected_members") if target_dorm else None
         if target_dorm and target_dorm.get("status") == "setup":
             all_expected_connected = (
@@ -949,7 +979,7 @@ async def start_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -> N
                 and connected_count == expected_members
             )
         else:
-            all_expected_connected = total_count >= 2 and connected_count >= total_count
+            all_expected_connected = should_announce_all and total_count >= 2 and connected_count >= total_count
 
         if all_expected_connected:
             announced_key = f"all_connected_{dorm_id}_{expected_members or total_count}"
@@ -992,7 +1022,7 @@ async def start_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -> N
         inline_markup = get_main_menu_inline_keyboard(is_cleaner=is_cleaner, dorm_code=dorm_code)
         persistent_reply_kb = get_reply_keyboard(is_cleaner=is_cleaner)
 
-        welcome_meme = config.get_meme_file("welcome")
+        welcome_meme = config.get_meme_file("welcome") if not was_already_connected else None
         if welcome_meme:
             try:
                 with open(welcome_meme, "rb") as photo:
@@ -1023,10 +1053,10 @@ async def start_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -> N
 
         name_confirmed = await db.get_setting(f"name_confirmed_{user.id}")
         is_setname_arg = context.args and len(context.args) > 0 and context.args[0].lower() in ("setname", "name")
+        is_active_member = bool(target_dorm and target_dorm.get("status") == "active" and db_member)
 
-        # Our dorm is already set up and running. Escape our dorm from automatic name prompts.
-        # Only prompt if user explicitly typed /name or /start setname, OR if it is a new unconfigured dorm user without a confirmed name.
-        if is_setname_arg or (not is_our_dorm and not name_confirmed):
+        # Active dorm members and already-connected members should never be re-prompted as first-time joiners.
+        if is_setname_arg or (not is_our_dorm and not name_confirmed and not is_active_member and not was_already_connected):
             context.user_data["awaiting_name"] = dorm_id
             name_prompt = (
                 f"👤 **What is your name?**\n\n"
