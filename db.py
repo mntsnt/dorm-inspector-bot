@@ -1086,6 +1086,96 @@ async def get_admin_overview() -> Dict[str, Any]:
     """Return full platform overview for authenticated bot platform administrators."""
     return await asyncio.to_thread(_get_admin_overview_sync)
 
+def _admin_rotate_dorm_code_sync(dorm_id: int) -> Tuple[bool, str]:
+    """Generate and persist a fresh unique dorm code for an existing dorm."""
+    with _get_connection() as conn:
+        cursor = conn.cursor()
+        cursor.execute("SELECT dorm_id FROM dorms WHERE dorm_id = ?", (dorm_id,))
+        if not cursor.fetchone():
+            return False, "Dorm not found."
+        new_code = _generate_unique_dorm_code_sync(cursor, dorm_id)
+        cursor.execute(
+            "UPDATE dorms SET dorm_code = ?, updated_at = CURRENT_TIMESTAMP WHERE dorm_id = ?",
+            (new_code, dorm_id),
+        )
+        conn.commit()
+        return True, new_code
+
+async def admin_rotate_dorm_code(dorm_id: int) -> Tuple[bool, str]:
+    ok, result = await asyncio.to_thread(_admin_rotate_dorm_code_sync, dorm_id)
+    if ok:
+        notify_dorm_change(dorm_id)
+    return ok, result
+
+def _admin_clear_dorm_fines_sync(dorm_id: int, admin_id: int = 0) -> Tuple[bool, int]:
+    """Mark all unpaid fines in a dorm as paid."""
+    now_iso = config.get_current_time().isoformat()
+    with _get_connection() as conn:
+        cursor = conn.cursor()
+        cursor.execute("SELECT dorm_id FROM dorms WHERE dorm_id = ?", (dorm_id,))
+        if not cursor.fetchone():
+            return False, 0
+        default_gid = getattr(config, "DEFAULT_GROUP_ID", getattr(config, "GROUP_ID", 0))
+        if dorm_id in (0, default_gid):
+            cursor.execute(
+                """
+                UPDATE fines
+                SET status = 'paid', paid_at = ?, marked_paid_by = ?
+                WHERE (dorm_id = ? OR dorm_id = 0) AND status = 'unpaid';
+                """,
+                (now_iso, admin_id, dorm_id),
+            )
+        else:
+            cursor.execute(
+                """
+                UPDATE fines
+                SET status = 'paid', paid_at = ?, marked_paid_by = ?
+                WHERE dorm_id = ? AND status = 'unpaid';
+                """,
+                (now_iso, admin_id, dorm_id),
+            )
+        cleared = int(cursor.rowcount or 0)
+        conn.commit()
+        return True, cleared
+
+async def admin_clear_dorm_fines(dorm_id: int, admin_id: int = 0) -> Tuple[bool, int]:
+    ok, cleared = await asyncio.to_thread(_admin_clear_dorm_fines_sync, dorm_id, admin_id)
+    if ok and cleared > 0:
+        notify_dorm_change(dorm_id)
+    return ok, cleared
+
+def _admin_delete_dorm_sync(dorm_id: int) -> Tuple[bool, Dict[str, Any]]:
+    """Permanently delete a dorm and its dorm-scoped records."""
+    with _get_connection() as conn:
+        cursor = conn.cursor()
+        cursor.execute("SELECT dorm_id, dorm_name, dorm_code FROM dorms WHERE dorm_id = ?", (dorm_id,))
+        row = cursor.fetchone()
+        if not row:
+            return False, {}
+        info = dict(row)
+        for table in ("ai_chat_history", "swap_requests", "fines", "weeks", "dorm_pairs", "dorm_members"):
+            cursor.execute(f"DELETE FROM {table} WHERE dorm_id = ?", (dorm_id,))
+        for prefix in (
+            "all_connected_",
+            "bot_setup_done_",
+            "bot_setup_pending_",
+            "onboarding_msg_",
+            "setup_notice_",
+            "ai_notice_",
+            "setup_step_",
+        ):
+            cursor.execute("DELETE FROM settings WHERE key = ?", (f"{prefix}{dorm_id}",))
+        cursor.execute("DELETE FROM settings WHERE key LIKE ?", (f"announced_{dorm_id}_%",))
+        cursor.execute("DELETE FROM dorms WHERE dorm_id = ?", (dorm_id,))
+        conn.commit()
+        return True, info
+
+async def admin_delete_dorm(dorm_id: int) -> Tuple[bool, Dict[str, Any]]:
+    ok, info = await asyncio.to_thread(_admin_delete_dorm_sync, dorm_id)
+    if ok:
+        notify_dorm_change(dorm_id)
+    return ok, info
+
 def _update_dorm_status_sync(dorm_id: int, status: str) -> None:
     with _get_connection() as conn:
         conn.execute("UPDATE dorms SET status = ?, updated_at = CURRENT_TIMESTAMP WHERE dorm_id = ?", (status, dorm_id))

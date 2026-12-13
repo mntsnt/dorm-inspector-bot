@@ -625,5 +625,78 @@ class TestWebStatusDashboard(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(logout_res.status_code, 200)
             self.assertFalse(logout_res.json()["is_admin"])
 
+    async def test_status_portal_link_targets_code_entry(self):
+        """Status and Admin portal links open /?portal=1 so users land on dorm code insertion."""
+        status_res = await self.client.get("/status")
+        self.assertEqual(status_res.status_code, 200)
+        self.assertIn('href="/?portal=1"', status_res.text)
+
+        admin_res = await self.client.get("/admin")
+        self.assertEqual(admin_res.status_code, 200)
+        self.assertIn('href="/?portal=1"', admin_res.text)
+
+        dash_res = await self.client.get("/")
+        self.assertEqual(dash_res.status_code, 200)
+        self.assertIn("portalEntryRequested", dash_res.text)
+        self.assertIn("openPortalModal(true, true)", dash_res.text)
+
+    async def test_admin_dorm_management_actions(self):
+        """Authenticated admin can rotate dorm code, clear fines, clear AI key, and delete dorms."""
+        dorm_id = -100888777666
+        await db.create_or_update_dorm(
+            dorm_id=dorm_id,
+            admin_id=777001,
+            dorm_name="Manageable Dorm",
+            start_date="2026-12-14",
+            status="active",
+            dorm_code="DORM-OLD-9999",
+        )
+        await db.add_dorm_member(dorm_id, 777001, "Leader", chat_id=777001, is_admin=1)
+        await db.add_dorm_member(dorm_id, 777002, "Mate", chat_id=777002)
+        await db.set_dorm_ai_key(dorm_id, "AIzaManageableKey")
+        await db.create_fines_for_week("2026-12-07", 777001, "Leader", 777002, "Mate", 50, dorm_id=dorm_id)
+
+        # Unauthenticated / non-admin requests blocked
+        unauth = await self.client.post(
+            f"/api/admin/dorms/{dorm_id}/rotate-code",
+            headers={"Origin": "http://test"},
+            json={},
+        )
+        self.assertEqual(unauth.status_code, 401)
+
+        non_admin = await self.client.delete(
+            f"/api/admin/dorms/{dorm_id}",
+            headers={"Origin": "http://test", **self._auth_headers(777001)},
+        )
+        self.assertEqual(non_admin.status_code, 403)
+
+        admin_headers = {"Origin": "http://test", **self._auth_headers(config.ADMIN_ID)}
+
+        # 1. Rotate dorm code
+        rot = await self.client.post(f"/api/admin/dorms/{dorm_id}/rotate-code", headers=admin_headers, json={})
+        self.assertEqual(rot.status_code, 200)
+        new_code = rot.json()["dorm_code"]
+        self.assertNotEqual(new_code, "DORM-OLD-9999")
+        dorm_after_rot = await db.get_dorm(dorm_id)
+        self.assertEqual(dorm_after_rot["dorm_code"], new_code)
+
+        # 2. Clear AI key
+        clear_ai = await self.client.post(f"/api/admin/dorms/{dorm_id}/clear-ai", headers=admin_headers, json={})
+        self.assertEqual(clear_ai.status_code, 200)
+        self.assertIsNone(await db.get_dorm_ai_key(dorm_id))
+
+        # 3. Clear unpaid fines
+        clear_fines = await self.client.post(f"/api/admin/dorms/{dorm_id}/clear-fines", headers=admin_headers, json={})
+        self.assertEqual(clear_fines.status_code, 200)
+        self.assertEqual(clear_fines.json()["cleared_count"], 2)
+        self.assertEqual(await db.get_unpaid_fines_summary(dorm_id), [])
+
+        # 4. Delete dorm cleanly without disturbing default dorm
+        delete_res = await self.client.delete(f"/api/admin/dorms/{dorm_id}", headers=admin_headers)
+        self.assertEqual(delete_res.status_code, 200)
+        self.assertEqual(delete_res.json()["dorm_name"], "Manageable Dorm")
+        self.assertIsNone(await db.get_dorm(dorm_id))
+        self.assertIsNotNone(await db.get_dorm(config.DEFAULT_GROUP_ID))
+
 if __name__ == "__main__":
     unittest.main()

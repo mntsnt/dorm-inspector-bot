@@ -466,6 +466,52 @@ async def get_admin_platform_overview(request: Request) -> Dict[str, Any]:
         **overview,
     }
 
+@app.post("/api/admin/dorms/{dorm_id}/rotate-code", response_class=JSONResponse)
+async def admin_rotate_dorm_code(request: Request, dorm_id: int) -> Dict[str, Any]:
+    """Generate a new unique dorm code for the selected dorm."""
+    _check_same_origin(request)
+    _require_platform_admin(request)
+    ok, result = await db.admin_rotate_dorm_code(dorm_id)
+    if not ok:
+        raise HTTPException(status_code=404, detail=result)
+    return {"ok": True, "dorm_id": dorm_id, "dorm_code": result}
+
+@app.post("/api/admin/dorms/{dorm_id}/clear-fines", response_class=JSONResponse)
+async def admin_clear_dorm_fines(request: Request, dorm_id: int) -> Dict[str, Any]:
+    """Mark all unpaid fines for a dorm as paid."""
+    _check_same_origin(request)
+    auth_ctx = _require_platform_admin(request)
+    admin_uid = int(auth_ctx.get("user_id") or 0)
+    ok, cleared = await db.admin_clear_dorm_fines(dorm_id, admin_uid)
+    if not ok:
+        raise HTTPException(status_code=404, detail="Dorm not found.")
+    return {"ok": True, "dorm_id": dorm_id, "cleared_count": cleared}
+
+@app.post("/api/admin/dorms/{dorm_id}/clear-ai", response_class=JSONResponse)
+async def admin_clear_dorm_ai_key(request: Request, dorm_id: int) -> Dict[str, Any]:
+    """Remove a dorm's custom AI key so it falls back to server defaults."""
+    _check_same_origin(request)
+    _require_platform_admin(request)
+    dorm = await db.get_dorm(dorm_id)
+    if not dorm:
+        raise HTTPException(status_code=404, detail="Dorm not found.")
+    await db.set_dorm_ai_key(dorm_id, None)
+    return {"ok": True, "dorm_id": dorm_id}
+
+@app.delete("/api/admin/dorms/{dorm_id}", response_class=JSONResponse)
+async def admin_delete_dorm(request: Request, dorm_id: int) -> Dict[str, Any]:
+    """Permanently remove a dorm and its dorm-scoped records."""
+    _check_same_origin(request)
+    _require_platform_admin(request)
+    ok, info = await db.admin_delete_dorm(dorm_id)
+    if not ok:
+        raise HTTPException(status_code=404, detail="Dorm not found.")
+    return {
+        "ok": True,
+        "dorm_id": dorm_id,
+        "dorm_name": info.get("dorm_name") or f"Dorm {dorm_id}",
+    }
+
 @app.get("/api/status", response_class=JSONResponse)
 async def get_system_status(request: Request) -> Dict[str, Any]:
     """Authenticated global system status and aggregated platform metrics."""
@@ -1513,19 +1559,31 @@ DASHBOARD_HTML = """<!DOCTYPE html>
 
     // --- Portal Modal (Code Entrance) ---
     let userOpenedModal = false;
+    let portalEntryRequested = (() => {
+      try {
+        const p = new URLSearchParams(window.location.search);
+        return (p.has('portal') || p.has('enter')) && !(p.get('code') || p.get('dorm') || '').trim();
+      } catch (e) {
+        return false;
+      }
+    })();
 
-    function openPortalModal(fromUserClick = false) {
+    function openPortalModal(fromUserClick = false, clearInput = false) {
       if (fromUserClick) userOpenedModal = true;
       const modal = document.getElementById('code-portal-modal');
       const closeBtn = document.getElementById('portal-close-btn');
       const input = document.getElementById('portal-code-input');
+      const err = document.getElementById('portal-error-text');
       if (modal) {
         modal.classList.remove('hidden');
         if (closeBtn) {
           closeBtn.classList.remove('hidden');
         }
+        if (clearInput && err) err.classList.add('hidden');
         if (input) {
-          input.value = pendingDormCode || (currentDormData ? currentDormData.dorm_code : (localStorage.getItem('saved_dorm_code') || ''));
+          input.value = clearInput
+            ? ''
+            : (pendingDormCode || (currentDormData ? currentDormData.dorm_code : (localStorage.getItem('saved_dorm_code') || '')));
           if (!pendingDormCode) setTimeout(() => input.focus(), 150);
         }
       }
@@ -1575,6 +1633,7 @@ DASHBOARD_HTML = """<!DOCTYPE html>
       try {
         const success = await loadDormByCode(code);
         if (success) {
+          portalEntryRequested = false;
           closePortalModal();
         } else {
           if (pendingDormCode) {
@@ -1718,6 +1777,8 @@ DASHBOARD_HTML = """<!DOCTYPE html>
 
         try {
           const url = new URL(window.location);
+          url.searchParams.delete('portal');
+          url.searchParams.delete('enter');
           url.searchParams.set('code', data.dorm_code);
           window.history.replaceState({}, '', url);
         } catch (ue) {}
@@ -2218,6 +2279,11 @@ DASHBOARD_HTML = """<!DOCTYPE html>
               err.classList.remove('hidden');
             }
           }
+        } else if (portalEntryRequested) {
+          // Arrived via "Open Dorm Portal": show a clean code insertion gate without auto-loading cached dorm
+          const portalModal = document.getElementById('code-portal-modal');
+          const modalOpen = portalModal && !portalModal.classList.contains('hidden');
+          if (!modalOpen) openPortalModal(true, true);
         } else {
           // Direct visit without ?code= in URL:
           // Only auto-restore the user's previously entered dorm code from localStorage.
@@ -2422,7 +2488,7 @@ PUBLIC_STATUS_HTML = """<!DOCTYPE html>
 
     <div class="footer">
       <span id="last-updated">Updating...</span>
-      <a href="/">← Open Dorm Portal</a>
+      <a href="/?portal=1">← Open Dorm Portal</a>
     </div>
   </main>
 
@@ -2560,6 +2626,98 @@ ADMIN_HTML = """<!DOCTYPE html>
       border-color: #f4f4f5;
     }
     .btn-primary:hover { background: #e4e4e7; }
+    .btn-xs {
+      padding: 4px 8px;
+      font-size: 11px;
+      border-radius: 6px;
+      background: #18181b;
+    }
+    .btn-danger {
+      color: #fca5a5;
+      border-color: rgba(248, 113, 113, 0.28);
+    }
+    .btn-danger:hover {
+      background: rgba(248, 113, 113, 0.12);
+      border-color: rgba(248, 113, 113, 0.5);
+    }
+    .row-actions {
+      display: flex;
+      flex-wrap: wrap;
+      gap: 5px;
+    }
+    .view-tabs {
+      display: flex;
+      flex-wrap: wrap;
+      gap: 6px;
+    }
+    .view-tab {
+      background: #111114;
+      color: #a1a1aa;
+      border: 1px solid #27272a;
+      border-radius: 8px;
+      padding: 6px 12px;
+      font-size: 12.5px;
+      font-weight: 600;
+      cursor: pointer;
+    }
+    .view-tab.active {
+      background: #f4f4f5;
+      color: #09090b;
+      border-color: #f4f4f5;
+    }
+    .subbar {
+      display: flex;
+      flex-wrap: wrap;
+      align-items: center;
+      justify-content: space-between;
+      gap: 8px;
+      margin-bottom: 12px;
+    }
+    .toast {
+      margin-bottom: 14px;
+      padding: 10px 14px;
+      border-radius: 10px;
+      font-size: 12.5px;
+      border: 1px solid #27272a;
+      background: #141417;
+      color: #e4e4e7;
+    }
+    .toast.ok {
+      border-color: rgba(74, 222, 128, 0.35);
+      background: rgba(74, 222, 128, 0.08);
+      color: #86efac;
+    }
+    .toast.err {
+      border-color: rgba(248, 113, 113, 0.35);
+      background: rgba(248, 113, 113, 0.08);
+      color: #fca5a5;
+    }
+    .chip-scope {
+      display: inline-flex;
+      align-items: center;
+      gap: 6px;
+      font-size: 12px;
+      padding: 4px 10px;
+      border-radius: 999px;
+      background: rgba(56, 189, 248, 0.1);
+      border: 1px solid rgba(56, 189, 248, 0.35);
+      color: #7dd3fc;
+      cursor: pointer;
+    }
+    .copy-code {
+      cursor: pointer;
+      background: #18181b;
+      border: 1px solid #27272a;
+      color: #e4e4e7;
+      padding: 2px 7px;
+      border-radius: 6px;
+      font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+      font-size: 11px;
+    }
+    .copy-code:hover { border-color: #52525b; }
+    .wrap { max-width: 1120px; padding: 20px 16px 40px; }
+    .card { padding: 12px 14px; }
+    .value { font-size: 22px; }
     .hidden { display: none !important; }
 
     .auth-card {
@@ -2779,10 +2937,10 @@ ADMIN_HTML = """<!DOCTYPE html>
       </div>
       <div class="actions">
         <span class="pill"><span class="dot"></span><span id="admin-status-pill">LOCKED</span></span>
-        <button class="btn hidden" id="admin-refresh-btn" onclick="loadAdminOverview()">Refresh</button>
-        <button class="btn hidden" id="admin-logout-btn" onclick="adminLogout()">Sign Out</button>
+        <button class="btn hidden" id="admin-refresh-btn" onclick="refreshAdminConsole()">Refresh</button>
+        <a class="btn" href="/?portal=1">Dorm Portal</a>
         <a class="btn" href="/status">Public Status</a>
-        <a class="btn" href="/">Dorm Portal</a>
+        <button class="btn hidden" id="admin-logout-btn" onclick="adminLogout()">Sign Out</button>
       </div>
     </div>
 
@@ -2790,7 +2948,7 @@ ADMIN_HTML = """<!DOCTYPE html>
       <span class="auth-tag">Admin Only</span>
       <h2 class="auth-title">Sign in to Admin Console</h2>
       <p class="auth-desc" id="admin-gate-desc">
-        Authenticate as the configured bot administrator to view newly registered dorms, member rosters, DM connections, AI keys, and fines.
+        Authenticate as the configured bot administrator to manage dorms, member rosters, DM connections, AI keys, and fines.
       </p>
 
       <div id="admin-telegram-box" class="auth-box hidden">
@@ -2810,60 +2968,69 @@ ADMIN_HTML = """<!DOCTYPE html>
     </section>
 
     <div id="admin-content" class="hidden">
+      <div id="admin-action-toast" class="toast hidden"></div>
+
       <div class="grid">
         <section class="card">
-          <div class="label">Registered Dorms</div>
+          <div class="label">Dorms</div>
           <div class="value" id="kpi-dorms">0</div>
           <div class="meta" id="kpi-dorms-meta">--</div>
         </section>
         <section class="card">
-          <div class="label">Registered Users</div>
+          <div class="label">Users</div>
           <div class="value" id="kpi-users">0</div>
           <div class="meta" id="kpi-users-meta">--</div>
         </section>
         <section class="card">
-          <div class="label">AI &amp; Cleaning Weeks</div>
+          <div class="label">Weeks &amp; AI</div>
           <div class="value" id="kpi-ai">0</div>
           <div class="meta" id="kpi-ai-meta">--</div>
         </section>
         <section class="card">
-          <div class="label">Fines &amp; Uptime</div>
+          <div class="label">Unpaid Fines</div>
           <div class="value" id="kpi-fines">0 ETB</div>
           <div class="meta" id="kpi-fines-meta">--</div>
         </section>
       </div>
 
       <div class="toolbar">
-        <div class="search-wrap">
-          <input id="admin-search" type="search" placeholder="Search dorms, users, @username, IDs, or codes..." oninput="renderAdminTables()">
+        <div class="view-tabs" id="admin-view-tabs">
+          <button class="view-tab active" data-view="dorms" onclick="switchAdminView('dorms')">Dorms (<span id="dorms-tab-count">0</span>)</button>
+          <button class="view-tab" data-view="members" onclick="switchAdminView('members')">Members (<span id="members-tab-count">0</span>)</button>
+          <button class="view-tab" data-view="dm" onclick="switchAdminView('dm')">DM-Only (<span id="dm-tab-count">0</span>)</button>
         </div>
-        <div class="tabs" id="dorm-filter-tabs">
-          <button class="tab active" data-filter="all" onclick="setDormFilter('all', this)">All Dorms</button>
-          <button class="tab" data-filter="new" onclick="setDormFilter('new', this)">New (7d)</button>
-          <button class="tab" data-filter="active" onclick="setDormFilter('active', this)">Active</button>
-          <button class="tab" data-filter="setup" onclick="setDormFilter('setup', this)">In Setup</button>
-          <button class="tab" data-filter="ai" onclick="setDormFilter('ai', this)">Custom AI</button>
+        <div class="search-wrap">
+          <input id="admin-search" type="search" placeholder="Search dorms, codes, users, @username, or ID..." oninput="renderMinimalWorkspace()">
         </div>
       </div>
 
-      <section class="section">
-        <div class="section-head">
-          <div>
-            <div class="section-title">Registered Dorms (<span id="dorms-visible-count">0</span>)</div>
-            <div class="section-sub">Ordered newest first · raw AI keys are never displayed</div>
-          </div>
+      <div class="subbar">
+        <div class="tabs" id="dorm-filter-tabs">
+          <button class="tab active" data-filter="all" onclick="setDormFilter('all', this)">All</button>
+          <button class="tab" data-filter="active" onclick="setDormFilter('active', this)">Active</button>
+          <button class="tab" data-filter="setup" onclick="setDormFilter('setup', this)">In Setup</button>
+          <button class="tab" data-filter="new" onclick="setDormFilter('new', this)">New (7d)</button>
+          <button class="tab" data-filter="ai" onclick="setDormFilter('ai', this)">Custom AI</button>
         </div>
+        <div class="tabs hidden" id="member-filter-tabs">
+          <button class="tab active" data-ufilter="all" onclick="setUserFilter('all', this)">All</button>
+          <button class="tab" data-ufilter="dm" onclick="setUserFilter('dm', this)">DM Connected</button>
+          <button class="tab" data-ufilter="admins" onclick="setUserFilter('admins', this)">Dorm Admins</button>
+          <button class="tab" data-ufilter="nodm" onclick="setUserFilter('nodm', this)">No DM</button>
+        </div>
+        <button id="scoped-dorm-chip" class="chip-scope hidden" onclick="clearDormScope()"></button>
+      </div>
+
+      <section id="panel-dorms" class="section">
         <div class="table-wrap">
           <table>
             <thead>
               <tr>
                 <th>Dorm</th>
-                <th>Code &amp; Telegram IDs</th>
                 <th>Admin</th>
-                <th>Members</th>
-                <th>AI &amp; Week</th>
-                <th>Fines</th>
-                <th>Registered</th>
+                <th>Roster</th>
+                <th>Progress &amp; Fines</th>
+                <th>Actions</th>
               </tr>
             </thead>
             <tbody id="admin-dorms-body"></tbody>
@@ -2871,19 +3038,7 @@ ADMIN_HTML = """<!DOCTYPE html>
         </div>
       </section>
 
-      <section class="section">
-        <div class="section-head">
-          <div>
-            <div class="section-title">Registered Users &amp; Members (<span id="users-visible-count">0</span>)</div>
-            <div class="section-sub">Memberships inside dorms ordered most recent first</div>
-          </div>
-          <div class="tabs">
-            <button class="tab active" data-ufilter="all" onclick="setUserFilter('all', this)">All</button>
-            <button class="tab" data-ufilter="dm" onclick="setUserFilter('dm', this)">DM Connected</button>
-            <button class="tab" data-ufilter="admins" onclick="setUserFilter('admins', this)">Dorm Admins</button>
-            <button class="tab" data-ufilter="nodm" onclick="setUserFilter('nodm', this)">No DM Yet</button>
-          </div>
-        </div>
+      <section id="panel-members" class="section hidden">
         <div class="table-wrap">
           <table>
             <thead>
@@ -2891,8 +3046,7 @@ ADMIN_HTML = """<!DOCTYPE html>
                 <th>User</th>
                 <th>Dorm</th>
                 <th>Role</th>
-                <th>DM Status</th>
-                <th>Tsidat</th>
+                <th>DM &amp; Tsidat</th>
                 <th>Joined</th>
               </tr>
             </thead>
@@ -2901,13 +3055,7 @@ ADMIN_HTML = """<!DOCTYPE html>
         </div>
       </section>
 
-      <section id="standalone-users-section" class="section hidden">
-        <div class="section-head">
-          <div>
-            <div class="section-title">Bot DM Users Not Yet in a Dorm (<span id="standalone-count">0</span>)</div>
-            <div class="section-sub">Users who ran /start in private DM without joining a dorm</div>
-          </div>
-        </div>
+      <section id="panel-dm" class="section hidden">
         <div class="table-wrap">
           <table>
             <thead>
@@ -2921,6 +3069,11 @@ ADMIN_HTML = """<!DOCTYPE html>
           </table>
         </div>
       </section>
+
+      <span id="dorms-visible-count" class="hidden">0</span>
+      <span id="users-visible-count" class="hidden">0</span>
+      <span id="standalone-count" class="hidden">0</span>
+      <div id="standalone-users-section" class="hidden"></div>
     </div>
   </main>
 
@@ -3028,14 +3181,22 @@ ADMIN_HTML = """<!DOCTYPE html>
       activeDormFilter = filter;
       document.querySelectorAll('#dorm-filter-tabs .tab').forEach(t => t.classList.remove('active'));
       if (btn) btn.classList.add('active');
-      renderAdminTables();
+      if (typeof renderMinimalWorkspace === 'function') {
+        renderMinimalWorkspace();
+      } else {
+        renderAdminTables();
+      }
     }
 
     function setUserFilter(filter, btn) {
       activeUserFilter = filter;
       btn.parentElement.querySelectorAll('.tab').forEach(t => t.classList.remove('active'));
       if (btn) btn.classList.add('active');
-      renderAdminTables();
+      if (typeof renderMinimalWorkspace === 'function') {
+        renderMinimalWorkspace();
+      } else {
+        renderAdminTables();
+      }
     }
 
     function renderAdminTables() {
@@ -3217,6 +3378,280 @@ ADMIN_HTML = """<!DOCTYPE html>
       renderAdminTables();
     }
 
+    let activeAdminView = 'dorms';
+    let scopedDormId = null;
+    let scopedDormLabel = '';
+
+    function showAdminToast(message, isError = false) {
+      const el = document.getElementById('admin-action-toast');
+      if (!el) return;
+      el.innerText = message;
+      el.className = `toast ${isError ? 'err' : 'ok'}`;
+    }
+
+    async function copyDormCodeText(code, btn) {
+      if (!code) return;
+      try {
+        await navigator.clipboard.writeText(code);
+        if (btn) {
+          const prev = btn.innerText;
+          btn.innerText = 'Copied';
+          setTimeout(() => { btn.innerText = prev; }, 1200);
+        }
+      } catch (e) {
+        showAdminToast(`Dorm code: ${code}`);
+      }
+    }
+
+    function switchAdminView(view) {
+      activeAdminView = view;
+      document.querySelectorAll('#admin-view-tabs .view-tab').forEach(btn => {
+        btn.classList.toggle('active', btn.dataset.view === view);
+      });
+      document.getElementById('panel-dorms').classList.toggle('hidden', view !== 'dorms');
+      document.getElementById('panel-members').classList.toggle('hidden', view !== 'members');
+      document.getElementById('panel-dm').classList.toggle('hidden', view !== 'dm');
+
+      document.getElementById('dorm-filter-tabs').classList.toggle('hidden', view !== 'dorms');
+      document.getElementById('member-filter-tabs').classList.toggle('hidden', view !== 'members');
+
+      const chip = document.getElementById('scoped-dorm-chip');
+      if (chip) {
+        chip.classList.toggle('hidden', !(view === 'members' && scopedDormId !== null));
+      }
+      renderMinimalWorkspace();
+    }
+
+    function inspectDormMembers(dormId) {
+      const dorm = (adminData && adminData.dorms || []).find(d => d.dorm_id === dormId);
+      scopedDormId = dormId;
+      scopedDormLabel = dorm ? dorm.dorm_name : `Dorm ${dormId}`;
+      const chip = document.getElementById('scoped-dorm-chip');
+      if (chip) {
+        chip.innerText = `Dorm: ${scopedDormLabel} ×`;
+      }
+      switchAdminView('members');
+    }
+
+    function clearDormScope() {
+      scopedDormId = null;
+      scopedDormLabel = '';
+      const chip = document.getElementById('scoped-dorm-chip');
+      if (chip) chip.classList.add('hidden');
+      renderMinimalWorkspace();
+    }
+
+    function renderMinimalWorkspace() {
+      if (!adminData) return;
+      const query = (document.getElementById('admin-search').value || '').trim().toLowerCase();
+
+      const dorms = (adminData.dorms || []).filter(d => {
+        if (activeDormFilter === 'new' && !d.is_new) return false;
+        if (activeDormFilter === 'active' && d.status !== 'active') return false;
+        if (activeDormFilter === 'setup' && d.status === 'active') return false;
+        if (activeDormFilter === 'ai' && !d.has_ai_key) return false;
+        if (!query) return true;
+        const hay = `${d.dorm_name} ${d.dorm_code} ${d.dorm_id} ${d.admin_name} ${d.admin_username} ${d.admin_id}`.toLowerCase();
+        return hay.includes(query);
+      });
+
+      const members = (adminData.memberships || []).filter(m => {
+        if (scopedDormId !== null && m.dorm_id !== scopedDormId) return false;
+        if (activeUserFilter === 'dm' && !m.dm_connected) return false;
+        if (activeUserFilter === 'admins' && !m.is_admin) return false;
+        if (activeUserFilter === 'nodm' && m.dm_connected) return false;
+        if (!query) return true;
+        const hay = `${m.name} ${m.username} ${m.user_id} ${m.dorm_name} ${m.dorm_code}`.toLowerCase();
+        return hay.includes(query);
+      });
+
+      const standalone = (adminData.standalone_users || []).filter(u => {
+        if (!query) return true;
+        const hay = `${u.name} ${u.username} ${u.user_id}`.toLowerCase();
+        return hay.includes(query);
+      });
+
+      document.getElementById('dorms-tab-count').innerText = dorms.length;
+      document.getElementById('members-tab-count').innerText = members.length;
+      document.getElementById('dm-tab-count').innerText = standalone.length;
+
+      const dormsBody = document.getElementById('admin-dorms-body');
+      if (dorms.length === 0) {
+        dormsBody.innerHTML = '<tr><td colspan="5" class="empty">No matching dorms.</td></tr>';
+      } else {
+        dormsBody.innerHTML = dorms.map(d => {
+          const statusBadge = d.status === 'active'
+            ? '<span class="badge b-ok">Active</span>'
+            : '<span class="badge b-warn">Setup</span>';
+          const newBadge = d.is_new ? ' <span class="badge b-new">New</span>' : '';
+          const aiBadge = d.has_ai_key ? ' <span class="badge b-ok">AI</span>' : '';
+          const weekLabel = d.latest_week_status && d.latest_week_status !== 'none'
+            ? `<span class="badge b-muted">${escapeHtml(d.latest_week_status)}</span>`
+            : '<span class="muted">No weeks</span>';
+          const fineHtml = d.unpaid_fines_etb > 0
+            ? `<span class="badge b-err">${d.unpaid_fines_etb} ETB unpaid</span>`
+            : `<span class="muted">0 ETB unpaid</span>`;
+          const portalUrl = `/?code=${encodeURIComponent(d.dorm_code || '')}`;
+          const safeCode = escapeHtml(d.dorm_code || '');
+          const cleanUsername = d.admin_username ? `@${escapeHtml(d.admin_username)}` : `ID ${escapeHtml(d.admin_id)}`;
+          return `<tr>
+            <td>
+              <div><strong>${escapeHtml(d.dorm_name)}</strong> ${statusBadge}${newBadge}${aiBadge}</div>
+              <div style="margin-top:4px;display:flex;align-items:center;gap:6px;">
+                <button class="copy-code" onclick="copyDormCodeText('${safeCode}', this)" title="Copy dorm code">${safeCode}</button>
+                <span class="mono muted">${escapeHtml(d.dorm_id)}</span>
+              </div>
+            </td>
+            <td>
+              <div>${escapeHtml(d.admin_name)}</div>
+              <div class="muted">${cleanUsername}</div>
+            </td>
+            <td>
+              <div>${d.member_count}${d.expected_members ? '/' + d.expected_members : ''} members</div>
+              <div class="muted">${d.connected_members} DM · ${d.cleaners_per_week}/wk</div>
+            </td>
+            <td>
+              <div>${d.completed_weeks}/${d.total_weeks} wks ${weekLabel}</div>
+              <div style="margin-top:4px;">${fineHtml}</div>
+            </td>
+            <td>
+              <div class="row-actions">
+                <a class="btn btn-xs" href="${portalUrl}" target="_blank" rel="noopener">Open</a>
+                <button class="btn btn-xs" onclick="inspectDormMembers(${d.dorm_id})">Members</button>
+                <button class="btn btn-xs" onclick="runDormAction(${d.dorm_id}, 'rotate')">New Code</button>
+                ${d.unpaid_fines_etb > 0 ? `<button class="btn btn-xs" onclick="runDormAction(${d.dorm_id}, 'clear_fines')">Clear Fines</button>` : ''}
+                ${d.has_ai_key ? `<button class="btn btn-xs" onclick="runDormAction(${d.dorm_id}, 'clear_ai')">Remove AI</button>` : ''}
+                <button class="btn btn-xs btn-danger" onclick="runDormAction(${d.dorm_id}, 'delete')">Delete</button>
+              </div>
+            </td>
+          </tr>`;
+        }).join('');
+      }
+
+      const usersBody = document.getElementById('admin-users-body');
+      if (members.length === 0) {
+        usersBody.innerHTML = '<tr><td colspan="5" class="empty">No matching members.</td></tr>';
+      } else {
+        usersBody.innerHTML = members.map(m => {
+          const roleBadge = m.is_admin ? '<span class="badge b-warn">Admin</span>' : '<span class="badge b-muted">Member</span>';
+          const pairText = m.pair_number ? ` · P${m.pair_number}` : '';
+          const dmBadge = m.dm_connected ? '<span class="badge b-ok">DM OK</span>' : '<span class="badge b-err">No DM</span>';
+          const newBadge = m.is_new ? ' <span class="badge b-new">New</span>' : '';
+          return `<tr>
+            <td>
+              <div><strong>${escapeHtml(m.name)}</strong>${newBadge}</div>
+              <div class="muted">${m.username ? '@' + escapeHtml(m.username) + ' · ' : ''}${escapeHtml(m.user_id)}</div>
+            </td>
+            <td>
+              <div>${escapeHtml(m.dorm_name)}</div>
+              <div class="mono muted">${escapeHtml(m.dorm_code)}</div>
+            </td>
+            <td>${roleBadge}<span class="muted">${pairText}</span></td>
+            <td>${dmBadge} <span class="muted">· ${m.tsidat_balance} Tsidat</span></td>
+            <td class="muted">${formatShortTime(m.joined_at)}</td>
+          </tr>`;
+        }).join('');
+      }
+
+      const standaloneBody = document.getElementById('admin-standalone-body');
+      if (standalone.length === 0) {
+        standaloneBody.innerHTML = '<tr><td colspan="3" class="empty">No DM-only users.</td></tr>';
+      } else {
+        standaloneBody.innerHTML = standalone.map(u => {
+          const dmBadge = u.dm_connected ? '<span class="badge b-ok">DM OK</span>' : '<span class="badge b-muted">Seen</span>';
+          return `<tr>
+            <td>
+              <div><strong>${escapeHtml(u.name)}</strong></div>
+              <div class="muted">${u.username ? '@' + escapeHtml(u.username) + ' · ' : ''}${escapeHtml(u.user_id)}</div>
+            </td>
+            <td>${dmBadge}</td>
+            <td class="muted">${formatShortTime(u.updated_at)}</td>
+          </tr>`;
+        }).join('');
+      }
+    }
+
+    async function runDormAction(dormId, action) {
+      const dorm = (adminData && adminData.dorms || []).find(d => d.dorm_id === dormId);
+      const label = dorm ? `${dorm.dorm_name} (${dorm.dorm_code})` : `Dorm ${dormId}`;
+
+      if (action === 'rotate' && !confirm(`Generate a new dorm code for ${label}? Existing code links will stop working.`)) return;
+      if (action === 'clear_fines' && !confirm(`Mark all unpaid fines as paid for ${label}?`)) return;
+      if (action === 'clear_ai' && !confirm(`Remove custom AI key for ${label}?`)) return;
+      if (action === 'delete' && !confirm(`PERMANENTLY DELETE ${label} (${dorm ? dorm.member_count : 0} members)? This cannot be undone.`)) return;
+
+      const endpoints = {
+        rotate: { url: `/api/admin/dorms/${dormId}/rotate-code`, method: 'POST' },
+        clear_fines: { url: `/api/admin/dorms/${dormId}/clear-fines`, method: 'POST' },
+        clear_ai: { url: `/api/admin/dorms/${dormId}/clear-ai`, method: 'POST' },
+        delete: { url: `/api/admin/dorms/${dormId}`, method: 'DELETE' },
+      };
+      const cfg = endpoints[action];
+      if (!cfg) return;
+
+      try {
+        const res = await fetch(cfg.url, {
+          method: cfg.method,
+          credentials: 'same-origin',
+          headers: { 'Content-Type': 'application/json' },
+          body: cfg.method === 'POST' ? '{}' : undefined,
+        });
+        const payload = await res.json();
+        if (!res.ok) throw new Error(payload.detail || 'Action failed.');
+
+        if (action === 'rotate') showAdminToast(`New dorm code for ${dorm ? dorm.dorm_name : dormId}: ${payload.dorm_code}`);
+        else if (action === 'clear_fines') showAdminToast(`Cleared ${payload.cleared_count} unpaid fine record(s) for ${label}.`);
+        else if (action === 'clear_ai') showAdminToast(`Removed custom AI key for ${label}.`);
+        else if (action === 'delete') {
+          if (scopedDormId === dormId) clearDormScope();
+          showAdminToast(`Deleted ${payload.dorm_name}.`);
+        }
+        await refreshAdminConsole();
+      } catch (err) {
+        showAdminToast(err.message || 'Admin action failed.', true);
+      }
+    }
+
+    async function refreshAdminConsole() {
+      const res = await fetch('/api/admin/overview', {
+        credentials: 'same-origin',
+        cache: 'no-store'
+      });
+      if (res.status === 401 || res.status === 403) {
+        await initAdminPage();
+        return;
+      }
+      if (!res.ok) {
+        throw new Error('Failed to load admin overview.');
+      }
+      adminData = await res.json();
+      const s = adminData.summary || {};
+      const ai = adminData.ai || {};
+      const dbInfo = adminData.database || {};
+
+      document.getElementById('admin-status-pill').innerText = 'ADMIN LIVE';
+      document.getElementById('admin-subtitle').innerText =
+        `${dbInfo.engine || 'DB'} · ${s.total_dorms ?? 0} dorms · ${s.unique_users ?? 0} users · ${adminData.uptime || '--'}`;
+
+      document.getElementById('kpi-dorms').innerText = s.total_dorms ?? 0;
+      document.getElementById('kpi-dorms-meta').innerText =
+        `${s.active_dorms ?? 0} active · ${s.setup_dorms ?? 0} setup · ${s.new_dorms_7d ?? 0} new`;
+
+      document.getElementById('kpi-users').innerText = s.unique_users ?? 0;
+      document.getElementById('kpi-users-meta').innerText =
+        `${s.connected_users ?? 0} DM connected · ${s.dm_only_users ?? 0} DM-only`;
+
+      document.getElementById('kpi-ai').innerText = `${s.completed_weeks ?? 0} Done`;
+      document.getElementById('kpi-ai-meta').innerText =
+        `${s.pending_reviews ?? 0} pending · ${s.dorms_with_ai ?? 0} dorm AI · ${ai.server_ai_set ? 'server AI on' : 'server AI off'}`;
+
+      document.getElementById('kpi-fines').innerText = `${s.total_unpaid_fines_etb ?? 0} ETB`;
+      document.getElementById('kpi-fines-meta').innerText =
+        `Paid: ${s.total_paid_fines_etb ?? 0} ETB · ${adminData.current_date || ''}`;
+
+      renderMinimalWorkspace();
+    }
+
     async function initAdminPage() {
       const gate = document.getElementById('admin-login-gate');
       const content = document.getElementById('admin-content');
@@ -3239,7 +3674,7 @@ ADMIN_HTML = """<!DOCTYPE html>
           refreshBtn.classList.remove('hidden');
           logoutBtn.classList.remove('hidden');
           if (msg) msg.innerText = '';
-          await loadAdminOverview();
+          await refreshAdminConsole();
           return;
         }
 
