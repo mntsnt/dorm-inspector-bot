@@ -595,6 +595,8 @@ def _init_db_sync_locked(db_path: Optional[Path] = None) -> None:
                     cursor.execute("DELETE FROM dorm_pairs WHERE dorm_id = ?", (legacy_dup,))
                     cursor.execute("UPDATE dorms SET status = 'inactive', updated_at = CURRENT_TIMESTAMP WHERE dorm_id = ?", (legacy_dup,))
 
+        _reconcile_established_dorms_sync(conn)
+
         conn.commit()
     engine_label = "PostgreSQL" if (db_path is None and is_postgres()) else str(target_path)
     logger.info("Database schema initialized and verified successfully (%s)", engine_label)
@@ -612,6 +614,178 @@ def _resolve_dorm_id(dorm_id: Optional[int]) -> int:
 # ---------------------------------------------------------------------------
 # Dorm Platform Operations
 # ---------------------------------------------------------------------------
+def _dorm_has_history_sync(dorm_id: int) -> bool:
+    """Return True when a dorm already has recorded weeks, fines, or Tsidat activity."""
+    with _get_connection() as conn:
+        cursor = conn.cursor()
+        cursor.execute("SELECT 1 FROM weeks WHERE dorm_id = ? LIMIT 1", (dorm_id,))
+        if cursor.fetchone():
+            return True
+        cursor.execute("SELECT 1 FROM fines WHERE dorm_id = ? LIMIT 1", (dorm_id,))
+        if cursor.fetchone():
+            return True
+        cursor.execute(
+            "SELECT 1 FROM dorm_members WHERE dorm_id = ? AND COALESCE(tsidat_balance, 0) > 0 LIMIT 1",
+            (dorm_id,),
+        )
+        return bool(cursor.fetchone())
+
+async def dorm_has_history(dorm_id: int) -> bool:
+    return await asyncio.to_thread(_dorm_has_history_sync, dorm_id)
+
+def _reconcile_established_dorms_sync(conn: Any) -> None:
+    """
+    Preserve schedule continuity for dorms with prior cleaning activity:
+    - Migrate orphaned dorm_id=0 weeks/fines to the active default dorm even when env vars are unset.
+    - Anchor dorms.start_date to at least the earliest recorded week/fine so week numbers never reset.
+    - Mark onboarding milestone flags so active dorms never trigger first-time celebrations again.
+    """
+    cursor = conn.cursor()
+
+    # 1. Migrate orphaned dorm_id=0 rows to the established default dorm if present
+    cursor.execute("SELECT 1 FROM weeks WHERE dorm_id = 0 LIMIT 1")
+    has_zero_weeks = bool(cursor.fetchone())
+    cursor.execute("SELECT 1 FROM fines WHERE dorm_id = 0 LIMIT 1")
+    has_zero_fines = bool(cursor.fetchone())
+    if has_zero_weeks or has_zero_fines:
+        target_gid = getattr(config, "GROUP_ID", 0) or 0
+        if not target_gid:
+            cursor.execute(
+                "SELECT dorm_id FROM dorms WHERE dorm_name = 'Dorm Cleaning Schedule' AND status = 'active' ORDER BY dorm_id ASC LIMIT 1"
+            )
+            row = cursor.fetchone()
+            if row:
+                target_gid = int(row["dorm_id"])
+            else:
+                cursor.execute("SELECT dorm_id FROM dorms WHERE dorm_id = -1002378440774 AND status = 'active' LIMIT 1")
+                row2 = cursor.fetchone()
+                if row2:
+                    target_gid = int(row2["dorm_id"])
+        if target_gid:
+            conn.execute(
+                "DELETE FROM weeks WHERE dorm_id = 0 AND week_start IN (SELECT week_start FROM weeks WHERE dorm_id = ?)",
+                (target_gid,),
+            )
+            conn.execute("UPDATE weeks SET dorm_id = ? WHERE dorm_id = 0", (target_gid,))
+            conn.execute(
+                """
+                DELETE FROM fines
+                WHERE dorm_id = 0
+                  AND EXISTS (
+                      SELECT 1 FROM fines f2
+                      WHERE f2.dorm_id = ? AND f2.week_start = fines.week_start AND f2.user_id = fines.user_id
+                  )
+                """,
+                (target_gid,),
+            )
+            conn.execute("UPDATE fines SET dorm_id = ? WHERE dorm_id = 0", (target_gid,))
+
+    # 2. Reconcile start_date and onboarding flags for every dorm that already has history
+    current_monday = config.get_monday_of_week(config.get_current_date()).isoformat()
+    cursor.execute("SELECT dorm_id, dorm_name, start_date, status, expected_members, created_at FROM dorms")
+    dorms = [dict(r) for r in cursor.fetchall()]
+
+    for dorm in dorms:
+        d_id = int(dorm["dorm_id"])
+        cur_start = (dorm.get("start_date") or "").strip()
+
+        cursor.execute(
+            "SELECT MIN(week_start) AS earliest FROM weeks WHERE dorm_id = ? AND week_start IS NOT NULL AND week_start != ''",
+            (d_id,),
+        )
+        w_row = cursor.fetchone()
+        w_earliest = w_row["earliest"] if w_row and w_row["earliest"] else None
+
+        cursor.execute(
+            "SELECT MIN(week_start) AS earliest FROM fines WHERE dorm_id = ? AND week_start IS NOT NULL AND week_start != ''",
+            (d_id,),
+        )
+        f_row = cursor.fetchone()
+        f_earliest = f_row["earliest"] if f_row and f_row["earliest"] else None
+
+        candidates = [c for c in (w_earliest, f_earliest) if isinstance(c, str) and len(c) == 10]
+        earliest_activity = min(candidates) if candidates else None
+
+        cursor.execute(
+            "SELECT 1 FROM dorm_members WHERE dorm_id = ? AND COALESCE(tsidat_balance, 0) > 0 LIMIT 1",
+            (d_id,),
+        )
+        has_tsidat = bool(cursor.fetchone())
+
+        has_history = bool(earliest_activity or has_tsidat)
+        if not has_history:
+            continue
+
+        if earliest_activity and (not cur_start or cur_start > earliest_activity):
+            conn.execute(
+                "UPDATE dorms SET start_date = ?, updated_at = CURRENT_TIMESTAMP WHERE dorm_id = ?",
+                (earliest_activity, d_id),
+            )
+        elif has_tsidat and dorm.get("status") == "active" and (not cur_start or cur_start > current_monday):
+            fallback_start = current_monday
+            created_raw = dorm.get("created_at")
+            c_date: Optional[date] = None
+            if isinstance(created_raw, datetime):
+                c_date = created_raw.date()
+            elif isinstance(created_raw, date):
+                c_date = created_raw
+            elif isinstance(created_raw, str) and len(created_raw) >= 10:
+                try:
+                    c_date = date.fromisoformat(created_raw[:10])
+                except ValueError:
+                    c_date = None
+            if c_date is not None:
+                c_mon = config.get_monday_of_week(c_date).isoformat()
+                if c_mon <= current_monday:
+                    fallback_start = c_mon
+            conn.execute(
+                "UPDATE dorms SET start_date = ?, updated_at = CURRENT_TIMESTAMP WHERE dorm_id = ?",
+                (fallback_start, d_id),
+            )
+
+        # Ensure established dorms never re-trigger first-time onboarding celebrations or name prompts
+        cursor.execute("SELECT user_id, name FROM dorm_members WHERE dorm_id = ?", (d_id,))
+        member_rows = [dict(r) for r in cursor.fetchall()]
+        member_count = len(member_rows)
+
+        conn.execute(
+            """
+            INSERT INTO settings (key, value, updated_at)
+            VALUES (?, '1', CURRENT_TIMESTAMP)
+            ON CONFLICT(key) DO UPDATE SET value = '1', updated_at = CURRENT_TIMESTAMP;
+            """,
+            (f"all_connected_{d_id}",),
+        )
+        if member_count >= 2:
+            conn.execute(
+                """
+                INSERT INTO settings (key, value, updated_at)
+                VALUES (?, '1', CURRENT_TIMESTAMP)
+                ON CONFLICT(key) DO UPDATE SET value = '1', updated_at = CURRENT_TIMESTAMP;
+                """,
+                (f"all_connected_{d_id}_{member_count}",),
+            )
+        exp = dorm.get("expected_members")
+        if exp:
+            conn.execute(
+                """
+                INSERT INTO settings (key, value, updated_at)
+                VALUES (?, '1', CURRENT_TIMESTAMP)
+                ON CONFLICT(key) DO UPDATE SET value = '1', updated_at = CURRENT_TIMESTAMP;
+                """,
+                (f"all_connected_{d_id}_{exp}",),
+            )
+        for mr in member_rows:
+            if (mr.get("name") or "").strip():
+                conn.execute(
+                    """
+                    INSERT INTO settings (key, value, updated_at)
+                    VALUES (?, '1', CURRENT_TIMESTAMP)
+                    ON CONFLICT(key) DO UPDATE SET value = '1', updated_at = CURRENT_TIMESTAMP;
+                    """,
+                    (f"name_confirmed_{mr['user_id']}",),
+                )
+
 def _create_or_update_dorm_sync(
     dorm_id: int,
     admin_id: int,
@@ -623,6 +797,7 @@ def _create_or_update_dorm_sync(
     dorm_code: Optional[str] = None,
     cleaners_per_week: int = 2
 ) -> Dict[str, Any]:
+    explicit_start_date = start_date
     if not start_date:
         start_date = getattr(config, "START_DATE_STR", "2026-11-23")
 
@@ -652,12 +827,12 @@ def _create_or_update_dorm_sync(
                 admin_id = excluded.admin_id,
                 dorm_name = excluded.dorm_name,
                 fine_amount = excluded.fine_amount,
-                start_date = COALESCE(excluded.start_date, dorms.start_date),
+                start_date = COALESCE(?, dorms.start_date),
                 status = excluded.status,
                 dorm_code = COALESCE(dorms.dorm_code, excluded.dorm_code),
                 cleaners_per_week = COALESCE(excluded.cleaners_per_week, dorms.cleaners_per_week, 2),
                 updated_at = CURRENT_TIMESTAMP;
-        """, (dorm_id, topic_id, admin_id, dorm_name, fine_amount, start_date, status, dorm_code, cleaners_per_week))
+        """, (dorm_id, topic_id, admin_id, dorm_name, fine_amount, start_date, status, dorm_code, cleaners_per_week, explicit_start_date))
         conn.commit()
 
         cursor = conn.cursor()

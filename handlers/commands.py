@@ -874,7 +874,8 @@ async def start_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -> N
                 )
                 logger.info("User %s (%s) joined dorm %s via deep-link", member_name, user.id, dorm["dorm_id"])
 
-                if not existing_member:
+                has_history = await db.dorm_has_history(dorm["dorm_id"])
+                if not existing_member and not has_history:
                     connected_count, member_count, _, _ = await db.get_connection_status(dorm["dorm_id"])
                     expected_members = dorm.get("expected_members")
                     if expected_members and dorm.get("status") == "setup":
@@ -900,17 +901,15 @@ async def start_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -> N
                         except Exception as e:
                             logger.warning("Could not ping dorm group %s on member join: %s", dorm["dorm_id"], e)
 
-                default_gid = getattr(config, "DEFAULT_GROUP_ID", -1002378440774)
+                default_gid = getattr(config, "DEFAULT_GROUP_ID", 0) or getattr(config, "GROUP_ID", 0) or -1002378440774
                 is_our_dorm = (
-                    dorm["dorm_id"] in (default_gid, getattr(config, "GROUP_ID", 0), 0)
+                    dorm["dorm_id"] in (default_gid, getattr(config, "GROUP_ID", 0))
                     or config.is_member(user.id)
                 )
                 name_confirmed = await db.get_setting(f"name_confirmed_{user.id}")
                 is_active_existing = bool(
                     existing_member
-                    and dorm.get("status") == "active"
-                    and existing_member.get("chat_id")
-                    and existing_member.get("chat_id") > 0
+                    and (dorm.get("status") == "active" or has_history)
                     and context.user_data.get("awaiting_name") != dorm["dorm_id"]
                 )
 
@@ -1005,8 +1004,9 @@ async def start_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -> N
 
         connected_count, total_count, connected_members, pending_members = await db.get_connection_status(dorm_id)
         conn_str = f"{connected_count}/{total_count}"
+        has_history = await db.dorm_has_history(dorm_id)
 
-        # Celebrate "all roommates connected" only when a newly connected member completes the roster
+        # Celebrate "all roommates connected" only during initial onboarding, never for already-running dorms
         should_announce_all = (not was_already_connected) or (target_dorm.get("status") == "setup")
         expected_members = target_dorm.get("expected_members") if target_dorm else None
         if target_dorm and target_dorm.get("status") == "setup":
@@ -1020,9 +1020,17 @@ async def start_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -> N
 
         if all_expected_connected:
             announced_key = f"all_connected_{dorm_id}_{expected_members or total_count}"
-            already_announced = await db.get_setting(announced_key)
-            if not already_announced:
+            already_announced = (
+                has_history
+                or bool(await db.get_setting(f"all_connected_{dorm_id}"))
+                or bool(await db.get_setting(announced_key))
+            )
+            if has_history and not await db.get_setting(announced_key):
                 await db.set_setting(announced_key, "1")
+                await db.set_setting(f"all_connected_{dorm_id}", "1")
+            elif not already_announced:
+                await db.set_setting(announced_key, "1")
+                await db.set_setting(f"all_connected_{dorm_id}", "1")
                 d_name = target_dorm["dorm_name"] if target_dorm else "Dorm"
                 topic_id = target_dorm.get("topic_id") if target_dorm else getattr(config, "TOPIC_ID", None)
                 group_text = (
@@ -1059,7 +1067,9 @@ async def start_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -> N
         inline_markup = get_main_menu_inline_keyboard(is_cleaner=is_cleaner, dorm_code=dorm_code)
         persistent_reply_kb = get_reply_keyboard(is_cleaner=is_cleaner)
 
-        welcome_meme = config.get_meme_file("welcome") if not was_already_connected else None
+        is_active_member = bool(target_dorm and (target_dorm.get("status") == "active" or has_history) and db_member)
+        show_first_welcome_meme = not (was_already_connected or has_history or is_active_member)
+        welcome_meme = config.get_meme_file("welcome") if show_first_welcome_meme else None
         if welcome_meme:
             try:
                 with open(welcome_meme, "rb") as photo:
@@ -1082,15 +1092,14 @@ async def start_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -> N
 
         await update.effective_message.reply_text(welcome_text, reply_markup=inline_markup, parse_mode=ParseMode.MARKDOWN)
 
-        default_gid = getattr(config, "DEFAULT_GROUP_ID", -1002378440774)
+        default_gid = getattr(config, "DEFAULT_GROUP_ID", 0) or getattr(config, "GROUP_ID", 0) or -1002378440774
         is_our_dorm = (
-            target_dorm_id in (default_gid, getattr(config, "GROUP_ID", 0), 0)
+            target_dorm_id in (default_gid, getattr(config, "GROUP_ID", 0))
             or config.is_member(user.id)
         )
 
         name_confirmed = await db.get_setting(f"name_confirmed_{user.id}")
         is_setname_arg = context.args and len(context.args) > 0 and context.args[0].lower() in ("setname", "name")
-        is_active_member = bool(target_dorm and target_dorm.get("status") == "active" and db_member)
 
         # Active dorm members and already-connected members should never be re-prompted as first-time joiners.
         if is_setname_arg or (not is_our_dorm and not name_confirmed and not is_active_member and not was_already_connected):

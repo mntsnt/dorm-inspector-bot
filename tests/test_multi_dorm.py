@@ -515,5 +515,101 @@ class TestMultiDormPlatform(unittest.IsolatedAsyncioTestCase):
             self.assertIn("Dorm Cleaning Schedule", status_reply)
             self.assertEqual(await db.resolve_dorm_for_user(mintesnot_uid), primary_dorm_id)
 
+    async def test_established_dorm_preserves_start_date_and_skips_first_time_onboarding(self):
+        """An already-running dorm keeps its historical schedule and never replays first-time onboarding."""
+        from datetime import date
+        from handlers.commands import start_command, status_command
+        from handlers.setup import setup_command
+
+        dorm_id = -1002378440774
+        await db.create_or_update_dorm(
+            dorm_id=dorm_id,
+            admin_id=6163528558,
+            dorm_name="Dorm Cleaning Schedule",
+            topic_id=2031,
+            start_date="2026-11-23",
+            status="active",
+        )
+        m_ids = [6163528558, 1758752115, 7220854785, 7000001, 7000002, 7000003, 7000004, 7000005]
+        for idx, uid in enumerate(m_ids):
+            chat_val = uid if idx < 7 else None
+            await db.add_dorm_member(dorm_id, uid, f"Member{idx}", chat_id=chat_val, is_admin=1 if idx == 0 else 0)
+        await db.set_dorm_pairs(dorm_id, [(m_ids[0], m_ids[1]), (m_ids[2], m_ids[3]), (m_ids[4], m_ids[5]), (m_ids[6], m_ids[7])])
+
+        # Record prior completed cleaning week starting 2026-11-23
+        await db.get_or_create_week("2026-11-23", 1, m_ids[0], m_ids[1], [m_ids[2]], dorm_id=dorm_id)
+        await db.approve_week_and_award_tokens("2026-11-23", dorm_id=dorm_id, rating=5, review_text="Spotless")
+
+        # 1. Calling create_or_update_dorm without start_date preserves 2026-11-23
+        with patch.object(config, "START_DATE_STR", "2026-12-14"):
+            await db.create_or_update_dorm(dorm_id=dorm_id, admin_id=6163528558, dorm_name="Dorm Cleaning Schedule")
+        dorm = await db.get_dorm(dorm_id)
+        self.assertEqual(dorm["start_date"], "2026-11-23")
+
+        # 2. Even if start_date drifted to 2026-12-14 in DB, init_db reconciles back to 2026-11-23 even with env IDs unset
+        with db._get_connection() as conn:
+            conn.execute("UPDATE dorms SET start_date = '2026-12-14' WHERE dorm_id = ?", (dorm_id,))
+            conn.commit()
+        with patch.object(config, "DEFAULT_GROUP_ID", 0), patch.object(config, "GROUP_ID", 0), patch.object(config, "ADMIN_ID", 0):
+            await db.init_db()
+
+        reconciled = await db.get_dorm(dorm_id)
+        self.assertEqual(reconciled["start_date"], "2026-11-23")
+
+        # 3. /status on 2026-12-13 reports Week #3 (not "Cleaning has not started yet")
+        with patch.object(config, "get_current_date", return_value=date(2026, 12, 13)):
+            status_upd = MagicMock()
+            status_upd.effective_chat.type = "group"
+            status_upd.effective_chat.id = dorm_id
+            status_upd.effective_user.id = m_ids[0]
+            status_upd.effective_message.reply_text = AsyncMock()
+            ctx = MagicMock()
+            ctx.args = []
+            ctx.user_data = {}
+            await status_command(status_upd, ctx)
+            status_msg = status_upd.effective_message.reply_text.call_args[0][0]
+            self.assertIn("Week #3", status_msg)
+            self.assertNotIn("has not started yet", status_msg)
+
+        # 4. When the 8th member sends /start in DM, no group "All roommates connected" or welcome meme/name prompt fires
+        dm_upd = MagicMock()
+        dm_upd.effective_chat.type = "private"
+        dm_upd.effective_chat.id = m_ids[7]
+        dm_upd.effective_user.id = m_ids[7]
+        dm_upd.effective_user.first_name = "Member7"
+        dm_upd.effective_user.username = "member7"
+        dm_upd.effective_message.reply_text = AsyncMock()
+        dm_upd.effective_message.reply_photo = AsyncMock()
+
+        dm_ctx = MagicMock()
+        dm_ctx.args = []
+        dm_ctx.user_data = {}
+        dm_ctx.bot.send_message = AsyncMock()
+        dm_ctx.bot.send_photo = AsyncMock()
+
+        with patch.object(config, "DEFAULT_GROUP_ID", 0), patch.object(config, "GROUP_ID", 0), patch.object(config, "get_current_date", return_value=date(2026, 12, 13)):
+            await start_command(dm_upd, dm_ctx)
+
+        self.assertEqual(dm_ctx.bot.send_message.await_count, 0)
+        self.assertEqual(dm_ctx.bot.send_photo.await_count, 0)
+        self.assertEqual(dm_upd.effective_message.reply_photo.await_count, 0)
+        self.assertNotIn("awaiting_name", dm_ctx.user_data)
+        dm_texts = [c[0][0] for c in dm_upd.effective_message.reply_text.call_args_list if c[0]]
+        self.assertTrue(any("Week 3 cleaners:" in t for t in dm_texts))
+        self.assertFalse(any("What is your name?" in t for t in dm_texts))
+
+        # 5. /setup in the group refuses to reset the established dorm
+        setup_upd = MagicMock()
+        setup_upd.effective_chat.type = "supergroup"
+        setup_upd.effective_chat.id = dorm_id
+        setup_upd.effective_chat.title = "Dorm Cleaning Schedule"
+        setup_upd.effective_user.id = m_ids[0]
+        setup_upd.effective_message.message_thread_id = 2031
+        setup_upd.effective_message.reply_text = AsyncMock()
+        with patch.object(config, "DEFAULT_GROUP_ID", 0), patch.object(config, "GROUP_ID", 0):
+            await setup_command(setup_upd, dm_ctx)
+        setup_reply = setup_upd.effective_message.reply_text.call_args[0][0]
+        self.assertIn("already set up and active", setup_reply)
+
 if __name__ == "__main__":
     unittest.main()

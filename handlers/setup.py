@@ -164,7 +164,10 @@ async def setup_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -> N
 
     # Create or update dorm record in database
     existing_dorm = await db.get_dorm(dorm_id)
-    if existing_dorm and existing_dorm.get("status") == "active":
+    has_history = await db.dorm_has_history(dorm_id)
+    if existing_dorm and (existing_dorm.get("status") == "active" or has_history):
+        if existing_dorm.get("status") != "active":
+            await db.update_dorm_status(dorm_id, "active")
         await msg.reply_text(
             f"**{existing_dorm['dorm_name']}** is already set up and active!\n\n"
             "Use /status to view duty, or /schedule to see upcoming pairs.\n"
