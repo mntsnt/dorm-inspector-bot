@@ -675,5 +675,58 @@ class TestMultiDormPlatform(unittest.IsolatedAsyncioTestCase):
         unlinked = await ai_service.ask_ai("hello", dorm_id=-100555666777)
         self.assertIn("not linked to a registered dorm yet", unlinked)
 
+    async def test_init_db_recovers_relocated_dorm_cleaning_schedule_to_canonical_supergroup(self):
+        """If Dorm Cleaning Schedule sits on another dorm_id while -1002378440774 is missing, init_db recovers it."""
+        from handlers import ai_chat
+
+        relocated_gid = -512345678
+        canonical_gid = -1002378440774
+        admin_uid = 6163528558
+
+        await db.create_or_update_dorm(
+            dorm_id=relocated_gid,
+            admin_id=admin_uid,
+            dorm_name="Dorm Cleaning Schedule",
+            start_date="2026-11-23",
+            status="active",
+        )
+        member_ids = [admin_uid, 1758752115, 7220854785, 9100001, 9100002, 9100003, 9100004, 9100005]
+        for idx, uid in enumerate(member_ids):
+            name = "Mintesnot" if idx == 0 else f"Mate{idx}"
+            await db.add_dorm_member(relocated_gid, uid, name, chat_id=uid, is_admin=1 if idx == 0 else 0)
+        await db.set_dorm_ai_key(relocated_gid, "gsk_recoveredKey987654")
+        await db.get_or_create_week("2026-11-23", 1, member_ids[0], member_ids[1], [member_ids[2]], dorm_id=relocated_gid)
+
+        with patch.object(config, "DEFAULT_GROUP_ID", 0), patch.object(config, "GROUP_ID", 0), patch.object(config, "ADMIN_ID", 0):
+            await db.init_db()
+
+        self.assertIsNone(await db.get_dorm(relocated_gid))
+        canonical = await db.get_dorm(canonical_gid)
+        self.assertIsNotNone(canonical)
+        self.assertEqual(canonical["dorm_name"], "Dorm Cleaning Schedule")
+        self.assertEqual(await db.get_dorm_ai_key(canonical_gid), "gsk_recoveredKey987654")
+        self.assertEqual(len(await db.get_dorm_members(canonical_gid)), 8)
+
+        grp_upd = MagicMock()
+        grp_upd.effective_user.id = admin_uid
+        grp_upd.effective_user.first_name = "Mintesnot"
+        grp_upd.effective_user.username = "mintesnot"
+        grp_upd.effective_chat.id = canonical_gid
+        grp_upd.effective_chat.type = "supergroup"
+        grp_upd.effective_message.text = "@inspector status"
+        grp_upd.effective_message.message_id = 55
+        grp_upd.effective_message.reply_to_message = None
+        grp_upd.effective_message.reply_text = AsyncMock()
+        grp_ctx = MagicMock()
+        grp_ctx.bot.username = "dorminspector_bot"
+        grp_ctx.bot.id = 999
+        grp_ctx.bot.send_chat_action = AsyncMock()
+
+        with patch("services.ai_service.query_openai", new_callable=AsyncMock) as mock_openai:
+            mock_openai.return_value = "Recovered and online!"
+            await ai_chat.handle_ai_mention(grp_upd, grp_ctx)
+            self.assertEqual(mock_openai.call_args[0][0], "gsk_recoveredKey987654")
+            self.assertEqual(grp_upd.effective_message.reply_text.call_args[0][0], "Recovered and online!")
+
 if __name__ == "__main__":
     unittest.main()
