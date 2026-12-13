@@ -1609,9 +1609,22 @@ async def activate_dorm_if_ready(
         notify_dorm_change(dorm_id)
     return ok
 
+def _resolve_ai_target_dorm_id(conn: Any, dorm_id: int) -> int:
+    """Resolve legacy/zero aliases to canonical dorm_id when targeting dorms.ai_api_key."""
+    cursor = conn.cursor()
+    cursor.execute("SELECT dorm_id FROM dorms WHERE dorm_id = ?", (dorm_id,))
+    if cursor.fetchone():
+        return dorm_id
+    if dorm_id in (-2378440774, 2378440774, 0):
+        dorm = _get_dorm_sync(dorm_id)
+        if dorm and dorm.get("dorm_id"):
+            return int(dorm["dorm_id"])
+    return dorm_id
+
 def _set_dorm_ai_key_sync(dorm_id: int, api_key: Optional[str]) -> None:
     with _get_connection() as conn:
-        conn.execute("UPDATE dorms SET ai_api_key = ?, updated_at = CURRENT_TIMESTAMP WHERE dorm_id = ?", (api_key, dorm_id))
+        target_id = _resolve_ai_target_dorm_id(conn, dorm_id)
+        conn.execute("UPDATE dorms SET ai_api_key = ?, updated_at = CURRENT_TIMESTAMP WHERE dorm_id = ?", (api_key, target_id))
         conn.commit()
 
 async def set_dorm_ai_key(dorm_id: int, api_key: Optional[str]) -> None:
@@ -1620,7 +1633,8 @@ async def set_dorm_ai_key(dorm_id: int, api_key: Optional[str]) -> None:
 def _get_dorm_ai_key_sync(dorm_id: int) -> Optional[str]:
     with _get_connection() as conn:
         cursor = conn.cursor()
-        cursor.execute("SELECT ai_api_key FROM dorms WHERE dorm_id = ?", (dorm_id,))
+        target_id = _resolve_ai_target_dorm_id(conn, dorm_id)
+        cursor.execute("SELECT ai_api_key FROM dorms WHERE dorm_id = ?", (target_id,))
         row = cursor.fetchone()
         if row and row["ai_api_key"]:
             return row["ai_api_key"].strip()

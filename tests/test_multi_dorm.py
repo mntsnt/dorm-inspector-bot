@@ -611,5 +611,69 @@ class TestMultiDormPlatform(unittest.IsolatedAsyncioTestCase):
         setup_reply = setup_upd.effective_message.reply_text.call_args[0][0]
         self.assertIn("already set up and active", setup_reply)
 
+    async def test_group_ai_uses_canonical_dorm_key_from_dm_and_alias_group(self):
+        """AI set in DM/canonical dorm works in aliased groups, and unlinked groups report linking status."""
+        from handlers import admin, ai_chat
+        from services import ai_service
+
+        canonical_gid = -1002378440774
+        alias_gid = -2378440774
+        admin_uid = 6163528558
+
+        await db.create_or_update_dorm(
+            dorm_id=canonical_gid,
+            admin_id=admin_uid,
+            dorm_name="Dorm Cleaning Schedule",
+            start_date="2026-11-23",
+            status="active",
+        )
+        await db.add_dorm_member(canonical_gid, admin_uid, "Mintesnot", chat_id=admin_uid, is_admin=1)
+
+        # Configure Groq key via /set_ai_key from legacy group alias
+        key_upd = MagicMock()
+        key_upd.effective_user.id = admin_uid
+        key_upd.effective_chat.id = alias_gid
+        key_upd.effective_chat.type = "group"
+        key_upd.effective_chat.send_message = AsyncMock()
+        key_upd.effective_message.delete = AsyncMock()
+        key_upd.effective_message.reply_text = AsyncMock()
+        key_ctx = MagicMock()
+        key_ctx.args = ["gsk_testGroqKey12345"]
+        await admin.set_ai_key_command(key_upd, key_ctx)
+
+        self.assertEqual(await db.get_dorm_ai_key(canonical_gid), "gsk_testGroqKey12345")
+        self.assertEqual(await db.get_dorm_ai_key(alias_gid), "gsk_testGroqKey12345")
+        self.assertIn("Groq", key_upd.effective_chat.send_message.call_args[0][0])
+
+        # @inspector and /inspector in alias group resolve canonical dorm_id and use its key
+        grp_upd = MagicMock()
+        grp_upd.effective_user.id = admin_uid
+        grp_upd.effective_user.first_name = "Mintesnot"
+        grp_upd.effective_user.username = "mintesnot"
+        grp_upd.effective_chat.id = alias_gid
+        grp_upd.effective_chat.type = "group"
+        grp_upd.effective_message.text = "@inspector hello"
+        grp_upd.effective_message.message_id = 42
+        grp_upd.effective_message.reply_to_message = None
+        grp_upd.effective_message.reply_text = AsyncMock()
+        grp_ctx = MagicMock()
+        grp_ctx.bot.username = "dorminspector_bot"
+        grp_ctx.bot.id = 999
+        grp_ctx.bot.send_chat_action = AsyncMock()
+        grp_ctx.args = ["hello"]
+
+        with patch("services.ai_service.query_openai", new_callable=AsyncMock) as mock_openai:
+            mock_openai.return_value = "Inspector online in group!"
+            await ai_chat.handle_ai_mention(grp_upd, grp_ctx)
+            self.assertEqual(mock_openai.call_args[0][0], "gsk_testGroqKey12345")
+            self.assertEqual(grp_upd.effective_message.reply_text.call_args[0][0], "Inspector online in group!")
+
+            await ai_chat.inspector_command(grp_upd, grp_ctx)
+            self.assertEqual(mock_openai.await_count, 2)
+
+        # Unlinked group returns a linking explanation instead of looping on /set_ai_key
+        unlinked = await ai_service.ask_ai("hello", dorm_id=-100555666777)
+        self.assertIn("not linked to a registered dorm yet", unlinked)
+
 if __name__ == "__main__":
     unittest.main()

@@ -123,6 +123,7 @@ async def handle_ai_mention(update: Update, context: ContextTypes.DEFAULT_TYPE) 
         dorm_id = chat.id
         dorm = await db.get_dorm(dorm_id)
         if dorm:
+            dorm_id = dorm["dorm_id"]
             member = await db.get_dorm_member(dorm_id, user.id)
             if not member and user.id != dorm.get("admin_id"):
                 return
@@ -197,6 +198,7 @@ async def inspector_command(update: Update, context: ContextTypes.DEFAULT_TYPE) 
         dorm_id = chat.id
         dorm = await db.get_dorm(dorm_id)
         if dorm:
+            dorm_id = dorm["dorm_id"]
             member = await db.get_dorm_member(dorm_id, user.id)
             if not member and user.id != dorm.get("admin_id"):
                 await message.reply_text("You are not a member of this dorm.")

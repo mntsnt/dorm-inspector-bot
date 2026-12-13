@@ -289,6 +289,7 @@ async def set_ai_key_command(update: Update, context: ContextTypes.DEFAULT_TYPE)
     if not dorm or not _is_dorm_admin(user.id, dorm, target_dorm_id):
         await message.reply_text("Only the dorm admin can configure the AI API key.")
         return
+    target_dorm_id = dorm["dorm_id"]
 
     if not context.args or len(context.args) < 1:
         current_key = await db.get_dorm_ai_key(target_dorm_id)
@@ -321,7 +322,14 @@ async def set_ai_key_command(update: Update, context: ContextTypes.DEFAULT_TYPE)
         await chat.send_message("⚠️ That doesn't look like a valid API key. Please check and try again.")
         return
 
-    provider_name = "OpenAI" if api_key_input.startswith("sk-") else "Google Gemini"
+    from services.ai_service import resolve_provider_from_key
+    provider_labels = {
+        "gemini": "Google Gemini",
+        "groq": "Groq",
+        "openrouter": "OpenRouter",
+        "openai": "OpenAI",
+    }
+    provider_name = provider_labels.get(resolve_provider_from_key(api_key_input), "AI")
     await db.set_dorm_ai_key(target_dorm_id, api_key_input)
 
     masked_key = f"{api_key_input[:4]}...{api_key_input[-4:]}"

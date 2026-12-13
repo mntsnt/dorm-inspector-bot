@@ -1137,9 +1137,17 @@ async def ask_ai(
 
     # 4. If no provider is available:
     # - Secondary dorms are instructed to configure their own key (strict isolation)
+    # - Unlinked group chats get a clear setup/linking prompt instead of looping on /set_ai_key
     # - Primary dorm falls back to accurate in-character live DB context
     if not available_providers:
         if not is_primary_dorm:
+            dorm_record = await db.get_dorm(dorm_id)
+            if not dorm_record:
+                return (
+                    f"This group chat (ID: `{dorm_id}`) is not linked to a registered dorm yet.\n\n"
+                    "If you already set an AI key in private DM, run /setup or /ai_status in this group "
+                    "to check whether this group's chat ID is linked to your dorm."
+                )
             return (
                 "AI is not enabled for this dorm yet.\n\n"
                 "To activate AI in this group:\n"
