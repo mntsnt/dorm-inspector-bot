@@ -527,8 +527,13 @@ class TestWebStatusDashboard(unittest.IsolatedAsyncioTestCase):
         standalone_ids = [u["user_id"] for u in data["standalone_users"]]
         self.assertIn(555099, standalone_ids)
 
-        # 6. Optional WEB_ADMIN_KEY login disabled -> 503; enabled -> enforces same-origin & secret check
-        with patch.object(config, "WEB_ADMIN_KEY", ""):
+        # 6. Neither WEB_ADMIN_KEY nor BOT_TOKEN set -> 503; BOT_TOKEN fallback -> works when WEB_ADMIN_KEY unset
+        with patch.object(config, "WEB_ADMIN_KEY", ""), patch.object(config, "BOT_TOKEN", ""):
+            disabled_session = await self.client.get("/api/admin/session")
+            self.assertEqual(disabled_session.status_code, 200)
+            self.assertFalse(disabled_session.json()["admin_key_enabled"])
+            self.assertEqual(disabled_session.json()["admin_key_source"], "none")
+
             disabled_login = await self.client.post(
                 "/api/admin/login",
                 headers={"Origin": "http://test"},
@@ -536,13 +541,54 @@ class TestWebStatusDashboard(unittest.IsolatedAsyncioTestCase):
             )
             self.assertEqual(disabled_login.status_code, 503)
 
-        with patch.object(config, "WEB_ADMIN_KEY", "SecretAdminPass123"):
+        with patch.object(config, "WEB_ADMIN_KEY", ""), patch.object(config, "BOT_TOKEN", "FallbackBotToken:ABC"):
+            fallback_session = await self.client.get("/api/admin/session")
+            self.assertEqual(fallback_session.status_code, 200)
+            self.assertTrue(fallback_session.json()["admin_key_enabled"])
+            self.assertEqual(fallback_session.json()["admin_key_source"], "bot_token")
+
+            bad_fallback = await self.client.post(
+                "/api/admin/login",
+                headers={"Origin": "http://test"},
+                json={"access_key": "wrong-token"},
+            )
+            self.assertEqual(bad_fallback.status_code, 401)
+
+            good_fallback = await self.client.post(
+                "/api/admin/login",
+                headers={"Origin": "http://test"},
+                json={"access_key": "FallbackBotToken:ABC"},
+            )
+            self.assertEqual(good_fallback.status_code, 200)
+            fallback_cookie = good_fallback.cookies.get(web.ADMIN_AUTH_COOKIE_NAME)
+            self.assertTrue(fallback_cookie)
+
+            fallback_overview = await self.client.get(
+                "/api/admin/overview",
+                headers={"Cookie": f"{web.ADMIN_AUTH_COOKIE_NAME}={fallback_cookie}"},
+            )
+            self.assertEqual(fallback_overview.status_code, 200)
+            self.assertEqual(fallback_overview.json()["auth"]["method"], "admin_key")
+
+        # 7. Dedicated WEB_ADMIN_KEY -> overrides BOT_TOKEN fallback and enforces same-origin & secret check
+        with patch.object(config, "WEB_ADMIN_KEY", "SecretAdminPass123"), patch.object(config, "BOT_TOKEN", "FallbackBotToken:ABC"):
+            dedicated_session = await self.client.get("/api/admin/session")
+            self.assertEqual(dedicated_session.status_code, 200)
+            self.assertEqual(dedicated_session.json()["admin_key_source"], "web_admin_key")
+
             cross_origin = await self.client.post(
                 "/api/admin/login",
                 headers={"Origin": "https://evil.example"},
                 json={"access_key": "SecretAdminPass123"},
             )
             self.assertEqual(cross_origin.status_code, 403)
+
+            rejected_bot_token = await self.client.post(
+                "/api/admin/login",
+                headers={"Origin": "http://test"},
+                json={"access_key": "FallbackBotToken:ABC"},
+            )
+            self.assertEqual(rejected_bot_token.status_code, 401)
 
             bad_key = await self.client.post(
                 "/api/admin/login",

@@ -130,8 +130,18 @@ def _configured_platform_admin_id() -> int:
 def _configured_web_admin_key() -> str:
     return str(getattr(config, "WEB_ADMIN_KEY", "") or "").strip()
 
+def _admin_access_key_and_source() -> tuple[str, str]:
+    """Return (secret, source) for admin key auth without ever exposing the secret."""
+    dedicated_key = _configured_web_admin_key()
+    if dedicated_key:
+        return dedicated_key, "web_admin_key"
+    bot_token = str(getattr(config, "BOT_TOKEN", "") or "").strip()
+    if bot_token:
+        return bot_token, "bot_token"
+    return "", "none"
+
 def _admin_signing_key() -> Optional[bytes]:
-    key = _configured_web_admin_key()
+    key, _ = _admin_access_key_and_source()
     if not key:
         return None
     return hashlib.sha256(key.encode("utf-8") + b":platform-admin-session").digest()
@@ -367,18 +377,20 @@ async def get_admin_session_state(request: Request) -> Dict[str, Any]:
     ctx = _get_platform_admin_context(request)
     admin_id = _configured_platform_admin_id()
     telegram_enabled = bool(getattr(config, "BOT_USERNAME", "") and getattr(config, "BOT_TOKEN", "") and admin_id > 0)
+    secret, source = _admin_access_key_and_source()
     return {
         **ctx,
         "telegram_login_enabled": telegram_enabled,
-        "admin_key_enabled": bool(_configured_web_admin_key()),
+        "admin_key_enabled": bool(secret),
+        "admin_key_source": source,
         "admin_id_configured": admin_id > 0,
     }
 
 @app.post("/api/admin/login", response_class=JSONResponse)
 async def admin_key_login(request: Request, payload: AdminKeyLoginRequest) -> JSONResponse:
-    """Authenticate platform admin via optional dedicated WEB_ADMIN_KEY secret."""
+    """Authenticate platform admin via WEB_ADMIN_KEY (or BOT_TOKEN fallback when WEB_ADMIN_KEY is unset)."""
     _check_same_origin(request)
-    expected = _configured_web_admin_key()
+    expected, _ = _admin_access_key_and_source()
     if not expected:
         raise HTTPException(status_code=503, detail="Admin access key login is not enabled.")
     provided = (payload.access_key or "").strip()
@@ -2777,7 +2789,7 @@ ADMIN_HTML = """<!DOCTYPE html>
       </div>
 
       <form id="admin-key-form" class="auth-box hidden" onsubmit="submitAdminKey(event)">
-        <label class="auth-label" for="admin-key-input">Admin Access Key</label>
+        <label class="auth-label" id="admin-key-label" for="admin-key-input">Admin Access Key</label>
         <div class="input-row">
           <input id="admin-key-input" type="password" autocomplete="current-password" placeholder="Enter WEB_ADMIN_KEY" required>
           <button type="submit" class="btn btn-primary">Unlock</button>
@@ -3239,7 +3251,16 @@ ADMIN_HTML = """<!DOCTYPE html>
         if (state.telegram_login_enabled) {
           await mountAdminTelegramWidget();
         }
+        const keyLabel = document.getElementById('admin-key-label');
+        const keyInput = document.getElementById('admin-key-input');
         if (state.admin_key_enabled) {
+          if (state.admin_key_source === 'bot_token') {
+            if (keyLabel) keyLabel.innerText = 'Telegram Bot Token (WEB_ADMIN_KEY is not set on this server)';
+            if (keyInput) keyInput.placeholder = 'Paste your Bot Token from @BotFather';
+          } else {
+            if (keyLabel) keyLabel.innerText = 'Admin Access Key';
+            if (keyInput) keyInput.placeholder = 'Enter WEB_ADMIN_KEY';
+          }
           keyForm.classList.remove('hidden');
         } else {
           keyForm.classList.add('hidden');
