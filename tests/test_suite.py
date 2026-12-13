@@ -812,6 +812,12 @@ class TestDormInspectorBot(unittest.IsolatedAsyncioTestCase):
         non_cleaner_callbacks = [btn.callback_data for row in non_cleaner_kb.inline_keyboard for btn in row]
         self.assertNotIn("menu_done", non_cleaner_callbacks)
 
+        styled_kb = commands.get_main_menu_inline_keyboard(is_cleaner=True, dorm_code="DORM-TEST-1234")
+        self.assertEqual(len(styled_kb.inline_keyboard[0]), 3)
+        self.assertEqual(styled_kb.inline_keyboard[-1][0].text, "🌐 Open Dashboard")
+        self.assertEqual(styled_kb.inline_keyboard[-1][0].style, "primary")
+        self.assertTrue(styled_kb.to_dict())
+
         # 3. Mobile reply keyboard has quick jump options and is persistent
         cleaner_reply_kb = commands.get_reply_keyboard(is_cleaner=True)
         self.assertTrue(cleaner_reply_kb.is_persistent)

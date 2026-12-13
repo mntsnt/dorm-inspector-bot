@@ -415,7 +415,7 @@ async def send_dorm_announcement(
 
     # 2. Private DMs to Cleaners
     cleaner_btn = InlineKeyboardMarkup([
-        [InlineKeyboardButton("We cleaned", callback_data=f"cleaned_{dorm_id}_{week_info.week_start}")]
+        [InlineKeyboardButton("✅ We cleaned", callback_data=f"cleaned_{dorm_id}_{week_info.week_start}", style="success")]
     ])
     for c_id, c_name in week_info.cleaners:
         if not c_id:
@@ -531,7 +531,7 @@ async def send_dorm_cleaner_reminder(
         return False
 
     cleaner_btn = InlineKeyboardMarkup([
-        [InlineKeyboardButton("We cleaned", callback_data=f"cleaned_{dorm_id}_{week_info.week_start}")]
+        [InlineKeyboardButton("✅ We cleaned", callback_data=f"cleaned_{dorm_id}_{week_info.week_start}", style="success")]
     ])
     reminder_text = (
         "Reminder: You have cleaning duty this week.\n"
@@ -605,8 +605,8 @@ async def send_dorm_friday_check(
             return False
         approver_name = members_by_id.get(approver_id, f"ID {approver_id}") if approver_id else "Approver"
         review_keyboard = InlineKeyboardMarkup([[
-            InlineKeyboardButton("⭐ Review photo", callback_data=f"approve_{dorm_id}_{week_info.week_start}"),
-            InlineKeyboardButton("❌ Reject", callback_data=f"reject_{dorm_id}_{week_info.week_start}"),
+            InlineKeyboardButton("⭐ Review photo", callback_data=f"approve_{dorm_id}_{week_info.week_start}", style="primary"),
+            InlineKeyboardButton("❌ Reject", callback_data=f"reject_{dorm_id}_{week_info.week_start}", style="danger"),
         ]])
         await send_dm_with_fallback(
             context,

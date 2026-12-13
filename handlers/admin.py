@@ -463,8 +463,8 @@ async def set_approver_command(update: Update, context: ContextTypes.DEFAULT_TYP
         )
         kb = InlineKeyboardMarkup([
             [
-                InlineKeyboardButton("⭐ Approve", callback_data=f"approve_{target_dorm_id}_{week_info.week_start}"),
-                InlineKeyboardButton("❌ Reject", callback_data=f"reject_{target_dorm_id}_{week_info.week_start}"),
+                InlineKeyboardButton("⭐ Approve", callback_data=f"approve_{target_dorm_id}_{week_info.week_start}", style="success"),
+                InlineKeyboardButton("❌ Reject", callback_data=f"reject_{target_dorm_id}_{week_info.week_start}", style="danger"),
             ]
         ])
         caption = (

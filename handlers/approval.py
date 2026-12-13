@@ -320,13 +320,13 @@ async def approve_photo_callback(update: Update, context: ContextTypes.DEFAULT_T
     # Present 5-Star Inspection Review rating keyboard
     star_keyboard = InlineKeyboardMarkup([
         [
-            InlineKeyboardButton("⭐⭐⭐⭐⭐ (5★)", callback_data=f"rate_5_{dorm_id}_{week_start}"),
-            InlineKeyboardButton("⭐⭐⭐⭐ (4★)", callback_data=f"rate_4_{dorm_id}_{week_start}"),
+            InlineKeyboardButton("⭐⭐⭐⭐⭐ (5★)", callback_data=f"rate_5_{dorm_id}_{week_start}", style="success"),
+            InlineKeyboardButton("⭐⭐⭐⭐ (4★)", callback_data=f"rate_4_{dorm_id}_{week_start}", style="primary"),
         ],
         [
             InlineKeyboardButton("⭐⭐⭐ (3★)", callback_data=f"rate_3_{dorm_id}_{week_start}"),
             InlineKeyboardButton("⭐⭐ (2★)", callback_data=f"rate_2_{dorm_id}_{week_start}"),
-            InlineKeyboardButton("⭐ (1★)", callback_data=f"rate_1_{dorm_id}_{week_start}"),
+            InlineKeyboardButton("⭐ (1★)", callback_data=f"rate_1_{dorm_id}_{week_start}", style="danger"),
         ],
     ])
 

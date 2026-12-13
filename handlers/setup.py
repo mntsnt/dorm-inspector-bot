@@ -264,7 +264,7 @@ async def setup_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -> N
     )
 
     keyboard = InlineKeyboardMarkup([
-        [InlineKeyboardButton("➕ Tap to Join Dorm", url=join_url)],
+        [InlineKeyboardButton("➕ Tap to Join Dorm", url=join_url, style="primary")],
         [InlineKeyboardButton(
             f"👥 Expected roommates: {expected_members or 'Set count'}",
             callback_data=f"setup_roster_{dorm_id}"
@@ -276,18 +276,21 @@ async def setup_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -> N
         [
             InlineKeyboardButton(
                 f"{'✅ ' if team_size == 1 else ''}1 Cleaner",
-                callback_data=f"setteam_{dorm_id}_1"
+                callback_data=f"setteam_{dorm_id}_1",
+                style="primary" if team_size == 1 else None
             ),
             InlineKeyboardButton(
                 f"{'✅ ' if team_size == 2 else ''}2 Cleaners",
-                callback_data=f"setteam_{dorm_id}_2"
+                callback_data=f"setteam_{dorm_id}_2",
+                style="primary" if team_size == 2 else None
             ),
             InlineKeyboardButton(
                 f"{'✅ ' if team_size == 3 else ''}3 Cleaners",
-                callback_data=f"setteam_{dorm_id}_3"
+                callback_data=f"setteam_{dorm_id}_3",
+                style="primary" if team_size == 3 else None
             ),
         ],
-        [InlineKeyboardButton("🚀 Launch when roster is ready", callback_data=f"setup_launch_{dorm_id}")]
+        [InlineKeyboardButton("🚀 Launch when roster is ready", callback_data=f"setup_launch_{dorm_id}", style="success")]
     ])
 
     await msg.reply_text(setup_text, reply_markup=keyboard, parse_mode=ParseMode.MARKDOWN)
@@ -662,7 +665,7 @@ async def _render_setup_card(query, context, dorm_id: int) -> None:
     b3_label = "✅ 3 Cleaners" if team_size == 3 else "3 Cleaners"
 
     keyboard = InlineKeyboardMarkup([
-        [InlineKeyboardButton("➕ Tap to Join Dorm", url=join_url)],
+        [InlineKeyboardButton("➕ Tap to Join Dorm", url=join_url, style="primary")],
         [InlineKeyboardButton(
             f"👥 Expected roommates: {expected_members or 'Set count'}",
             callback_data=f"setup_roster_{dorm_id}"
@@ -672,11 +675,11 @@ async def _render_setup_card(query, context, dorm_id: int) -> None:
             InlineKeyboardButton("⚙️ Settings", callback_data=f"setup_settings_{dorm_id}")
         ],
         [
-            InlineKeyboardButton(b1_label, callback_data=f"setteam_{dorm_id}_1"),
-            InlineKeyboardButton(b2_label, callback_data=f"setteam_{dorm_id}_2"),
-            InlineKeyboardButton(b3_label, callback_data=f"setteam_{dorm_id}_3"),
+            InlineKeyboardButton(b1_label, callback_data=f"setteam_{dorm_id}_1", style="primary" if team_size == 1 else None),
+            InlineKeyboardButton(b2_label, callback_data=f"setteam_{dorm_id}_2", style="primary" if team_size == 2 else None),
+            InlineKeyboardButton(b3_label, callback_data=f"setteam_{dorm_id}_3", style="primary" if team_size == 3 else None),
         ],
-        [InlineKeyboardButton("🚀 Launch when roster is ready", callback_data=f"setup_launch_{dorm_id}")]
+        [InlineKeyboardButton("🚀 Launch when roster is ready", callback_data=f"setup_launch_{dorm_id}", style="success")]
     ])
 
     try:

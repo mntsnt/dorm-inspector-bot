@@ -196,7 +196,7 @@ async def handle_cleaner_done(
         bot_user = bot_info.username or "DormInspectorBot"
         dm_url = f"https://t.me/{bot_user}?start=submit"
         keyboard = InlineKeyboardMarkup([
-            [InlineKeyboardButton("📸 Open Bot in DM to Submit", url=dm_url)]
+            [InlineKeyboardButton("📸 Open Bot in DM to Submit", url=dm_url, style="primary")]
         ])
         await msg.reply_text(
             "📸 **Photo submissions are handled in private chat with the bot.**\n\n"
@@ -500,8 +500,8 @@ async def photo_message_handler(update: Update, context: ContextTypes.DEFAULT_TY
 
     approver_keyboard = InlineKeyboardMarkup([
         [
-            InlineKeyboardButton("⭐ Approve", callback_data=f"approve_{dorm_id}_{week_info.week_start}"),
-            InlineKeyboardButton("❌ Reject", callback_data=f"reject_{dorm_id}_{week_info.week_start}"),
+            InlineKeyboardButton("⭐ Approve", callback_data=f"approve_{dorm_id}_{week_info.week_start}", style="success"),
+            InlineKeyboardButton("❌ Reject", callback_data=f"reject_{dorm_id}_{week_info.week_start}", style="danger"),
         ]
     ])
 

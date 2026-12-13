@@ -40,7 +40,7 @@ def _dashboard_button(dorm_code: Optional[str]) -> Optional[InlineKeyboardButton
     url = config.get_dorm_dashboard_url(dorm_code)
     if not url:
         return None
-    return InlineKeyboardButton("🌐 Open Dashboard", url=url)
+    return InlineKeyboardButton("🌐 Open Dashboard", url=url, style="primary")
 
 async def check_member_permission(user_id: int, dorm_id: Optional[int] = None) -> bool:
     """Return True if user is a registered member of the target dorm (or any active dorm if dorm_id is None)."""
@@ -259,68 +259,47 @@ def get_main_menu_inline_keyboard(
     is_cleaner: bool = False,
     dorm_code: Optional[str] = None
 ) -> InlineKeyboardMarkup:
-    """Main menu grid for one-tap navigation. Submit Cleaning only shown if user is cleaner."""
+    """Main menu balanced grid with styled action and full-width website CTA."""
     dashboard_button = _dashboard_button(dorm_code)
 
-    if is_cleaner:
-        rows = [
-            [
-                InlineKeyboardButton("📋 Status", callback_data="menu_status"),
-                InlineKeyboardButton("📅 Schedule", callback_data="menu_schedule"),
-            ],
-            [
-                InlineKeyboardButton("🧼 Submit Cleaning", callback_data="menu_done"),
-                InlineKeyboardButton("💸 Fines", callback_data="menu_fines"),
-            ],
-            [
-                InlineKeyboardButton("📜 History", callback_data="menu_history"),
-                InlineKeyboardButton("ℹ️ Help", callback_data="menu_help"),
-            ],
-            [
-                InlineKeyboardButton("🪙 Tsidat Tokens", callback_data="menu_tsidat"),
-                InlineKeyboardButton("🎲 Dorm Roulette", callback_data="menu_spin"),
-            ],
-        ]
-        if dashboard_button:
-            rows.append([dashboard_button])
-        return InlineKeyboardMarkup(rows)
-
-    final_row = [InlineKeyboardButton("ℹ️ Help", callback_data="menu_help")]
-    if dashboard_button:
-        final_row.append(dashboard_button)
-    return InlineKeyboardMarkup([
+    rows = [
         [
             InlineKeyboardButton("📋 Status", callback_data="menu_status"),
             InlineKeyboardButton("📅 Schedule", callback_data="menu_schedule"),
-        ],
-        [
             InlineKeyboardButton("💸 Fines", callback_data="menu_fines"),
-            InlineKeyboardButton("📜 History", callback_data="menu_history"),
         ],
         [
-            InlineKeyboardButton("🪙 Tsidat Tokens", callback_data="menu_tsidat"),
-            InlineKeyboardButton("🎲 Dorm Roulette", callback_data="menu_spin"),
+            InlineKeyboardButton("📜 History", callback_data="menu_history"),
+            InlineKeyboardButton("🪙 Tsidat", callback_data="menu_tsidat"),
+            InlineKeyboardButton("🎲 Spin", callback_data="menu_spin"),
         ],
-        final_row,
-    ])
+    ]
+    if is_cleaner:
+        rows.append([
+            InlineKeyboardButton("🧼 Submit Cleaning", callback_data="menu_done", style="success"),
+            InlineKeyboardButton("ℹ️ Help", callback_data="menu_help"),
+        ])
+    else:
+        rows.append([
+            InlineKeyboardButton("ℹ️ Help", callback_data="menu_help"),
+        ])
+    if dashboard_button:
+        rows.append([dashboard_button])
+    return InlineKeyboardMarkup(rows)
 
 def get_reply_keyboard(is_cleaner: bool = False) -> ReplyKeyboardMarkup:
-    """Persistent mobile bottom keyboard sending direct Telegram slash commands."""
+    """Persistent mobile bottom keyboard arranged cleanly in balanced rows."""
     if is_cleaner:
         rows = [
-            ["/status", "/schedule"],
-            ["/submit", "/fines"],
-            ["/tokens", "/roulette"],
-            ["/history", "/help"],
-            ["/code", "/menu"],
+            [KeyboardButton("/status"), KeyboardButton("/schedule"), KeyboardButton("/fines")],
+            [KeyboardButton("/submit", style="success"), KeyboardButton("/tokens"), KeyboardButton("/roulette")],
+            [KeyboardButton("/history"), KeyboardButton("/code"), KeyboardButton("/menu", style="primary")],
         ]
     else:
         rows = [
-            ["/status", "/schedule"],
-            ["/fines", "/tokens"],
-            ["/roulette", "/history"],
-            ["/code", "/help"],
-            ["/menu"],
+            [KeyboardButton("/status"), KeyboardButton("/schedule"), KeyboardButton("/fines")],
+            [KeyboardButton("/tokens"), KeyboardButton("/roulette"), KeyboardButton("/history")],
+            [KeyboardButton("/code"), KeyboardButton("/help"), KeyboardButton("/menu", style="primary")],
         ]
     return ReplyKeyboardMarkup(
         rows,
@@ -465,14 +444,16 @@ async def get_status_content(user_id: Optional[int] = None, dorm_id: Optional[in
     if user_id and week_info and week_info.week_number >= 1 and not is_completed_duty:
         is_cleaner = user_id in eff_cleaner_ids
 
-    action_row = [
-        InlineKeyboardButton("Schedule", callback_data="menu_schedule"),
-        InlineKeyboardButton("Submit Cleaning", callback_data="menu_done")
-        if is_cleaner else InlineKeyboardButton("Fines", callback_data="menu_fines"),
+    nav_row = [
+        InlineKeyboardButton("📅 Schedule", callback_data="menu_schedule"),
+        InlineKeyboardButton("🧼 Submit Cleaning", callback_data="menu_done", style="success")
+        if is_cleaner else InlineKeyboardButton("💸 Fines", callback_data="menu_fines"),
+        InlineKeyboardButton("🏠 Menu", callback_data="menu_home"),
     ]
-    dashboard_row = [dashboard_button] if dashboard_button else []
-    dashboard_row.append(InlineKeyboardButton("Main Menu", callback_data="menu_home"))
-    keyboard = InlineKeyboardMarkup([action_row, dashboard_row])
+    rows = [nav_row]
+    if dashboard_button:
+        rows.append([dashboard_button])
+    keyboard = InlineKeyboardMarkup(rows)
 
     if not week_info or week_info.week_number < 1:
         start_date = dorm.get("start_date", "Soon")
@@ -561,15 +542,14 @@ async def get_schedule_content(dorm_id: Optional[int] = None, user_id: Optional[
         return "No active cleaning schedule found. Send /setup to configure your dorm.", _schedule_navigation_keyboard()
 
     dashboard_button = _dashboard_button(dorm.get("dorm_code"))
-    dashboard_row = [dashboard_button] if dashboard_button else []
-    dashboard_row.append(InlineKeyboardButton("Main Menu", callback_data="menu_home"))
-    keyboard = InlineKeyboardMarkup([
-        [
-            InlineKeyboardButton("Status", callback_data="menu_status"),
-            InlineKeyboardButton("Fines", callback_data="menu_fines"),
-        ],
-        dashboard_row
-    ])
+    rows = [[
+        InlineKeyboardButton("📋 Status", callback_data="menu_status"),
+        InlineKeyboardButton("💸 Fines", callback_data="menu_fines"),
+        InlineKeyboardButton("🏠 Menu", callback_data="menu_home"),
+    ]]
+    if dashboard_button:
+        rows.append([dashboard_button])
+    keyboard = InlineKeyboardMarkup(rows)
 
     resolved_id = dorm["dorm_id"]
     pairs = await db.get_dorm_pairs(resolved_id)
@@ -610,25 +590,19 @@ async def get_schedule_content(dorm_id: Optional[int] = None, user_id: Optional[
     return "\n".join(lines), keyboard
 
 def _schedule_navigation_keyboard() -> InlineKeyboardMarkup:
-    return InlineKeyboardMarkup([
-        [
-            InlineKeyboardButton("Status", callback_data="menu_status"),
-            InlineKeyboardButton("Fines", callback_data="menu_fines"),
-        ],
-        [InlineKeyboardButton("Main Menu", callback_data="menu_home")]
-    ])
+    return InlineKeyboardMarkup([[
+        InlineKeyboardButton("📋 Status", callback_data="menu_status"),
+        InlineKeyboardButton("💸 Fines", callback_data="menu_fines"),
+        InlineKeyboardButton("🏠 Menu", callback_data="menu_home"),
+    ]])
 
 async def get_fines_content(dorm_id: Optional[int] = None, user_id: Optional[int] = None) -> Tuple[str, InlineKeyboardMarkup]:
     """Generate unpaid fines ledger text and navigation buttons."""
-    keyboard = InlineKeyboardMarkup([
-        [
-            InlineKeyboardButton("Schedule", callback_data="menu_schedule"),
-            InlineKeyboardButton("History", callback_data="menu_history"),
-        ],
-        [
-            InlineKeyboardButton("Main Menu", callback_data="menu_home"),
-        ]
-    ])
+    keyboard = InlineKeyboardMarkup([[
+        InlineKeyboardButton("📅 Schedule", callback_data="menu_schedule"),
+        InlineKeyboardButton("📜 History", callback_data="menu_history"),
+        InlineKeyboardButton("🏠 Menu", callback_data="menu_home"),
+    ]])
 
     if user_id is not None and dorm_id is not None:
         member = await db.get_dorm_member(dorm_id, user_id)
@@ -661,15 +635,11 @@ async def get_fines_content(dorm_id: Optional[int] = None, user_id: Optional[int
 
 async def get_history_content(dorm_id: Optional[int] = None, user_id: Optional[int] = None) -> Tuple[str, InlineKeyboardMarkup]:
     """Generate past 8 weeks history text and navigation buttons."""
-    keyboard = InlineKeyboardMarkup([
-        [
-            InlineKeyboardButton("Fines", callback_data="menu_fines"),
-            InlineKeyboardButton("Help", callback_data="menu_help"),
-        ],
-        [
-            InlineKeyboardButton("Main Menu", callback_data="menu_home"),
-        ]
-    ])
+    keyboard = InlineKeyboardMarkup([[
+        InlineKeyboardButton("💸 Fines", callback_data="menu_fines"),
+        InlineKeyboardButton("ℹ️ Help", callback_data="menu_help"),
+        InlineKeyboardButton("🏠 Menu", callback_data="menu_home"),
+    ]])
 
     if user_id is not None and dorm_id is not None:
         member = await db.get_dorm_member(dorm_id, user_id)
@@ -716,15 +686,11 @@ async def get_history_content(dorm_id: Optional[int] = None, user_id: Optional[i
 
 def get_help_content() -> Tuple[str, InlineKeyboardMarkup]:
     """Generate user guide text and navigation buttons."""
-    keyboard = InlineKeyboardMarkup([
-        [
-            InlineKeyboardButton("History", callback_data="menu_history"),
-            InlineKeyboardButton("Status", callback_data="menu_status"),
-        ],
-        [
-            InlineKeyboardButton("Main Menu", callback_data="menu_home"),
-        ]
-    ])
+    keyboard = InlineKeyboardMarkup([[
+        InlineKeyboardButton("📜 History", callback_data="menu_history"),
+        InlineKeyboardButton("📋 Status", callback_data="menu_status"),
+        InlineKeyboardButton("🏠 Menu", callback_data="menu_home"),
+    ]])
 
     help_text = (
         "**Dorm Inspector Guide**\n\n"
@@ -738,15 +704,11 @@ def get_help_content() -> Tuple[str, InlineKeyboardMarkup]:
 
 async def get_done_content(user_id: int, dorm_id: Optional[int] = None) -> Tuple[str, InlineKeyboardMarkup]:
     """Generate cleaning submission instruction text."""
-    keyboard = InlineKeyboardMarkup([
-        [
-            InlineKeyboardButton("Status", callback_data="menu_status"),
-            InlineKeyboardButton("Schedule", callback_data="menu_schedule"),
-        ],
-        [
-            InlineKeyboardButton("Main Menu", callback_data="menu_home"),
-        ]
-    ])
+    keyboard = InlineKeyboardMarkup([[
+        InlineKeyboardButton("📋 Status", callback_data="menu_status"),
+        InlineKeyboardButton("📅 Schedule", callback_data="menu_schedule"),
+        InlineKeyboardButton("🏠 Menu", callback_data="menu_home"),
+    ]])
 
     msg = (
         "To submit cleaning duty:\n\n"
@@ -761,12 +723,12 @@ async def get_tsidat_content(dorm_id: Optional[int] = None, user_id: Optional[in
     """Generate Tsidat token leaderboard text and navigation buttons."""
     keyboard = InlineKeyboardMarkup([
         [
-            InlineKeyboardButton("Status", callback_data="menu_status"),
-            InlineKeyboardButton("Schedule", callback_data="menu_schedule"),
+            InlineKeyboardButton("📋 Status", callback_data="menu_status"),
+            InlineKeyboardButton("📅 Schedule", callback_data="menu_schedule"),
+            InlineKeyboardButton("🎲 Roulette", callback_data="menu_spin"),
         ],
         [
-            InlineKeyboardButton("🎲 Dorm Roulette", callback_data="menu_spin"),
-            InlineKeyboardButton("Main Menu", callback_data="menu_home"),
+            InlineKeyboardButton("🏠 Main Menu", callback_data="menu_home"),
         ]
     ])
 
@@ -1666,7 +1628,7 @@ async def dorm_code_command(update: Update, context: ContextTypes.DEFAULT_TYPE) 
         f"Anyone can enter `{code}` on the website to view this dorm's live cleaning schedule, photo approvals, fines, and Tsidat leaderboard!"
     )
     keyboard = InlineKeyboardMarkup([
-        [InlineKeyboardButton("🌐 Open Live Dashboard", url=web_url)]
+        [InlineKeyboardButton("🌐 Open Live Dashboard", url=web_url, style="primary")]
     ])
     await msg.reply_text(reply_text, parse_mode=ParseMode.MARKDOWN, reply_markup=keyboard)
 

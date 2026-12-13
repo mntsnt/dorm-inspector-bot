@@ -147,8 +147,8 @@ async def swap_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -> No
 
     keyboard = InlineKeyboardMarkup([
         [
-            InlineKeyboardButton("✅ Accept Swap (This Week Only)", callback_data=f"swap_acc_{swap_id}"),
-            InlineKeyboardButton("❌ Decline", callback_data=f"swap_dec_{swap_id}"),
+            InlineKeyboardButton("✅ Accept Swap (This Week Only)", callback_data=f"swap_acc_{swap_id}", style="success"),
+            InlineKeyboardButton("❌ Decline", callback_data=f"swap_dec_{swap_id}", style="danger"),
         ]
     ])
 
