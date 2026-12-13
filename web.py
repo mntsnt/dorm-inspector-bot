@@ -280,9 +280,12 @@ async def _get_review_context(
 @app.on_event("startup")
 async def on_startup() -> None:
     """Initialize database and seed default dorm if needed on server start."""
-    await db.init_db()
-    if getattr(config, "GROUP_ID", 0):
-        await db.seed_default_dorm()
+    try:
+        await db.init_db()
+        if getattr(config, "GROUP_ID", 0):
+            await db.seed_default_dorm()
+    except Exception as exc:
+        logger.warning("Deferred web startup DB initialization (%s); bot startup will retry.", exc)
 
 def get_uptime_seconds() -> int:
     return int(time.time() - START_TIME)

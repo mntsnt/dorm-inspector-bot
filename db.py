@@ -25,6 +25,8 @@ DB_PATH = config.DB_PATH
 
 _pg_pool: Optional[Any] = None
 _pg_checked: bool = False
+_pg_init_lock = threading.Lock()
+_init_db_lock = threading.Lock()
 _polling_lock_id = 7731001234567890123
 _dorm_change_listeners_lock = threading.Lock()
 _dorm_change_listeners: Set[Callable[[int], None]] = set()
@@ -58,41 +60,43 @@ def is_postgres() -> bool:
         return False
     if _pg_checked:
         return _pg_pool is not None
-    db_url = getattr(config, "DATABASE_URL", "") or os.getenv("DATABASE_URL", "").strip().strip('"').strip("'")
-    if not db_url or not (db_url.startswith("postgres://") or db_url.startswith("postgresql://")):
-        _pg_checked = True
-        _pg_pool = None
-        return False
-    try:
-        import psycopg2
-        from psycopg2 import pool
-        probe = psycopg2.connect(
-            db_url,
-            connect_timeout=3,
-            keepalives=1,
-            keepalives_idle=20,
-            keepalives_interval=5,
-            keepalives_count=3,
-        )
-        probe.close()
-        _pg_pool = pool.ThreadedConnectionPool(
-            minconn=1,
-            maxconn=15,
-            dsn=db_url,
-            keepalives=1,
-            keepalives_idle=20,
-            keepalives_interval=5,
-            keepalives_count=3,
-        )
-        _pg_checked = True
-        host_disp = db_url.split("@")[-1] if "@" in db_url else "configured host"
-        logger.info("Database engine: PostgreSQL connected (%s)", host_disp)
-        return True
-    except Exception as e:
-        host_disp = db_url.split("@")[-1] if "@" in db_url else "configured host"
-        _pg_checked = True
-        _pg_pool = None
-        raise RuntimeError(f"PostgreSQL is unreachable at {host_disp}: {e}") from e
+    with _pg_init_lock:
+        if _pg_checked:
+            return _pg_pool is not None
+        db_url = getattr(config, "DATABASE_URL", "") or os.getenv("DATABASE_URL", "").strip().strip('"').strip("'")
+        if not db_url or not (db_url.startswith("postgres://") or db_url.startswith("postgresql://")):
+            _pg_checked = True
+            _pg_pool = None
+            return False
+        try:
+            import psycopg2
+            from psycopg2 import pool
+            probe = psycopg2.connect(
+                db_url,
+                connect_timeout=3,
+                keepalives=1,
+                keepalives_idle=20,
+                keepalives_interval=5,
+                keepalives_count=3,
+            )
+            probe.close()
+            _pg_pool = pool.ThreadedConnectionPool(
+                minconn=1,
+                maxconn=8,
+                dsn=db_url,
+                keepalives=1,
+                keepalives_idle=20,
+                keepalives_interval=5,
+                keepalives_count=3,
+            )
+            _pg_checked = True
+            host_disp = db_url.split("@")[-1] if "@" in db_url else "configured host"
+            logger.info("Database engine: PostgreSQL connected (%s)", host_disp)
+            return True
+        except Exception as e:
+            host_disp = db_url.split("@")[-1] if "@" in db_url else "configured host"
+            _pg_pool = None
+            raise RuntimeError(f"PostgreSQL is unreachable at {host_disp}: {e}") from e
 
 def acquire_polling_lock():
     """Wait for exclusive PostgreSQL ownership before starting Telegram polling."""
@@ -342,6 +346,10 @@ def _generate_unique_dorm_code_sync(cursor, dorm_id: Optional[int] = None) -> st
 # ---------------------------------------------------------------------------
 def _init_db_sync(db_path: Optional[Path] = None) -> None:
     """Synchronous schema initialization with automatic column migrations."""
+    with _init_db_lock:
+        _init_db_sync_locked(db_path)
+
+def _init_db_sync_locked(db_path: Optional[Path] = None) -> None:
     target_path = db_path if db_path is not None else DB_PATH
     with _get_connection(db_path) as conn:
         cursor = conn.cursor()
