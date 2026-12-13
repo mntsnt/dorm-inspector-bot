@@ -858,6 +858,19 @@ async def reset_dorm_command(update: Update, context: ContextTypes.DEFAULT_TYPE)
         "Dorm schedule paused and reset to setup mode. Run /setup anytime to reconfigure pairs or add new roommates."
     )
 
+async def chat_migrated_handler(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    """Keep dorm data intact when Telegram upgrades a regular group chat into a supergroup."""
+    msg = update.effective_message
+    chat = update.effective_chat
+    if not msg:
+        return
+    old_id = getattr(msg, "migrate_from_chat_id", None) or (chat.id if chat else None)
+    new_id = getattr(msg, "migrate_to_chat_id", None) or (chat.id if chat and getattr(msg, "migrate_from_chat_id", None) else None)
+    if old_id and new_id and old_id != new_id:
+        migrated = await db.migrate_dorm_id(old_id, new_id)
+        if migrated:
+            logger.info("Migrated dorm records on group upgrade: %s -> %s", old_id, new_id)
+
 # ---------------------------------------------------------------------------
 # Registration
 # ---------------------------------------------------------------------------
@@ -882,3 +895,4 @@ def register_setup_handlers(application: Application) -> None:
     application.add_handler(CallbackQueryHandler(setup_back_callback, pattern=r"^setup_back_"))
     application.add_handler(CallbackQueryHandler(setup_launch_callback, pattern=r"^setup_launch_"))
     application.add_handler(MessageHandler(filters.StatusUpdate.NEW_CHAT_MEMBERS, new_chat_members_handler))
+    application.add_handler(MessageHandler(filters.StatusUpdate.MIGRATE, chat_migrated_handler))

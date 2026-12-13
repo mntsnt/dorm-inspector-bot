@@ -66,9 +66,24 @@ def is_postgres() -> bool:
     try:
         import psycopg2
         from psycopg2 import pool
-        probe = psycopg2.connect(db_url, connect_timeout=3)
+        probe = psycopg2.connect(
+            db_url,
+            connect_timeout=3,
+            keepalives=1,
+            keepalives_idle=20,
+            keepalives_interval=5,
+            keepalives_count=3,
+        )
         probe.close()
-        _pg_pool = pool.ThreadedConnectionPool(minconn=1, maxconn=15, dsn=db_url)
+        _pg_pool = pool.ThreadedConnectionPool(
+            minconn=1,
+            maxconn=15,
+            dsn=db_url,
+            keepalives=1,
+            keepalives_idle=20,
+            keepalives_interval=5,
+            keepalives_count=3,
+        )
         _pg_checked = True
         host_disp = db_url.split("@")[-1] if "@" in db_url else "configured host"
         logger.info("Database engine: PostgreSQL connected (%s)", host_disp)
@@ -90,6 +105,10 @@ def acquire_polling_lock():
     lock_conn = psycopg2.connect(
         db_url,
         connect_timeout=5,
+        keepalives=1,
+        keepalives_idle=20,
+        keepalives_interval=5,
+        keepalives_count=3,
         application_name="dorm-inspector-bot-polling-lock",
     )
     try:
@@ -553,6 +572,10 @@ def _init_db_sync(db_path: Optional[Path] = None) -> None:
         """)
         cursor.execute("CREATE INDEX IF NOT EXISTS idx_ai_history_chat ON ai_chat_history(chat_id, id);")
         cursor.execute("CREATE INDEX IF NOT EXISTS idx_ai_history_dorm ON ai_chat_history(dorm_id, id);")
+
+        # Repair any previously poisoned non-private (<= 0) chat_id entries written from group messages
+        cursor.execute("UPDATE users SET chat_id = NULL WHERE chat_id <= 0;")
+        cursor.execute("UPDATE dorm_members SET chat_id = NULL WHERE chat_id <= 0;")
 
         conn.commit()
     engine_label = "PostgreSQL" if (db_path is None and is_postgres()) else str(target_path)
@@ -1079,6 +1102,44 @@ async def update_dorm_settings(
     await asyncio.to_thread(_update_dorm_settings_sync, dorm_id, dorm_name, fine_amount, topic_id, start_date, cleaners_per_week)
     notify_dorm_change(dorm_id)
 
+def _migrate_dorm_id_sync(old_dorm_id: int, new_dorm_id: int) -> bool:
+    """Safely migrate a dorm and all related records when Telegram upgrades a group to a supergroup."""
+    if not old_dorm_id or not new_dorm_id or old_dorm_id == new_dorm_id:
+        return False
+    with _get_connection() as conn:
+        cursor = conn.cursor()
+        cursor.execute("SELECT dorm_id FROM dorms WHERE dorm_id = ?", (old_dorm_id,))
+        if not cursor.fetchone():
+            return False
+        cursor.execute("SELECT dorm_id FROM dorms WHERE dorm_id = ?", (new_dorm_id,))
+        if cursor.fetchone():
+            # Avoid overwriting an already-configured target supergroup dorm
+            return False
+
+        conn.execute(
+            "UPDATE dorms SET dorm_id = ?, updated_at = CURRENT_TIMESTAMP WHERE dorm_id = ?",
+            (new_dorm_id, old_dorm_id),
+        )
+        for table in ("dorm_members", "dorm_pairs", "weeks", "fines", "swap_requests", "ai_chat_history"):
+            conn.execute(f"UPDATE {table} SET dorm_id = ? WHERE dorm_id = ?", (new_dorm_id, old_dorm_id))
+
+        prefix = f"all_connected_{old_dorm_id}_"
+        cursor.execute("SELECT key, value FROM settings")
+        for row in cursor.fetchall():
+            k = row["key"]
+            if isinstance(k, str) and k.startswith(prefix):
+                new_key = f"all_connected_{new_dorm_id}_{k[len(prefix):]}"
+                conn.execute("UPDATE settings SET key = ? WHERE key = ?", (new_key, k))
+        conn.commit()
+        return True
+
+async def migrate_dorm_id(old_dorm_id: int, new_dorm_id: int) -> bool:
+    migrated = await asyncio.to_thread(_migrate_dorm_id_sync, old_dorm_id, new_dorm_id)
+    if migrated:
+        notify_dorm_change(old_dorm_id)
+        notify_dorm_change(new_dorm_id)
+    return migrated
+
 def _set_dorm_expected_members_sync(dorm_id: int, expected_members: int) -> bool:
     with _get_connection() as conn:
         cursor = conn.execute("""
@@ -1178,6 +1239,12 @@ async def get_dorm_ai_key(dorm_id: int) -> Optional[str]:
 # ---------------------------------------------------------------------------
 # User & Member Management Operations
 # ---------------------------------------------------------------------------
+def _sanitize_private_chat_id(chat_id: Optional[int]) -> Optional[int]:
+    """Only private Telegram chat IDs (> 0) are valid for direct messaging."""
+    if isinstance(chat_id, int) and not isinstance(chat_id, bool) and chat_id > 0:
+        return chat_id
+    return None
+
 def _normalize_telegram_username(username: Optional[str]) -> Optional[str]:
     if not isinstance(username, str):
         return None
@@ -1185,6 +1252,7 @@ def _normalize_telegram_username(username: Optional[str]) -> Optional[str]:
     return clean or None
 
 def _upsert_user_sync(user_id: int, name: str, chat_id: Optional[int], username: Optional[str]) -> None:
+    chat_id = _sanitize_private_chat_id(chat_id)
     username = _normalize_telegram_username(username)
     with _get_connection() as conn:
         conn.execute("""
@@ -1214,6 +1282,7 @@ def _sync_telegram_profile_sync(
     name = fallback_name.strip() if isinstance(fallback_name, str) else ""
     if not name:
         name = f"User {user_id}"
+    chat_id = _sanitize_private_chat_id(chat_id)
     username = _normalize_telegram_username(username)
     with _get_connection() as conn:
         conn.execute("""
@@ -1259,7 +1328,9 @@ def _get_user_chat_id_sync(user_id: int) -> Optional[int]:
         cursor = conn.cursor()
         cursor.execute("SELECT chat_id FROM users WHERE user_id = ?", (user_id,))
         row = cursor.fetchone()
-        return row["chat_id"] if row and row["chat_id"] else None
+        if row and row["chat_id"] and row["chat_id"] > 0:
+            return row["chat_id"]
+        return None
 
 async def get_user_chat_id(user_id: int) -> Optional[int]:
     return await asyncio.to_thread(_get_user_chat_id_sync, user_id)
@@ -1282,8 +1353,7 @@ def _add_dorm_member_sync(
         username = username.strip().lstrip("@")
     else:
         username = None
-    if chat_id is not None and not isinstance(chat_id, int):
-        chat_id = None
+    chat_id = _sanitize_private_chat_id(chat_id)
     with _get_connection() as conn:
         cursor = conn.cursor()
         # Enforce strict single-dorm membership:
@@ -1514,21 +1584,24 @@ async def get_dorm_member_by_name(dorm_id: Optional[int], name: str) -> Optional
     resolved_id = _resolve_dorm_id(dorm_id)
     return await asyncio.to_thread(_get_dorm_member_by_name_sync, resolved_id, name)
 
-def _get_user_dorms_sync(user_id: int) -> List[Dict[str, Any]]:
+def _get_user_dorms_sync(user_id: int, include_setup: bool = False) -> List[Dict[str, Any]]:
     default_gid = getattr(config, "DEFAULT_GROUP_ID", -1002378440774)
+    status_clause = "d.status IN ('active', 'setup')" if include_setup else "d.status = 'active'"
     with _get_connection() as conn:
         cursor = conn.cursor()
-        cursor.execute("""
+        cursor.execute(f"""
             SELECT d.*, m.is_admin AS user_is_admin, m.name AS member_name
             FROM dorms d
             JOIN dorm_members m ON d.dorm_id = m.dorm_id
-            WHERE m.user_id = ? AND d.status = 'active'
-            ORDER BY CASE WHEN d.dorm_id = ? THEN 0 ELSE 1 END, d.created_at ASC, d.dorm_id ASC;
+            WHERE m.user_id = ? AND {status_clause}
+            ORDER BY CASE WHEN d.status = 'active' THEN 0 ELSE 1 END,
+                     CASE WHEN d.dorm_id = ? THEN 0 ELSE 1 END,
+                     d.created_at ASC, d.dorm_id ASC;
         """, (user_id, default_gid))
         return [dict(r) for r in cursor.fetchall()]
 
-async def get_user_dorms(user_id: int) -> List[Dict[str, Any]]:
-    return await asyncio.to_thread(_get_user_dorms_sync, user_id)
+async def get_user_dorms(user_id: int, include_setup: bool = False) -> List[Dict[str, Any]]:
+    return await asyncio.to_thread(_get_user_dorms_sync, user_id, include_setup)
 
 # ---------------------------------------------------------------------------
 # Pairs Management Operations

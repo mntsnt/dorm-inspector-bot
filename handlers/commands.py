@@ -63,17 +63,33 @@ async def check_member_permission(user_id: int, dorm_id: Optional[int] = None) -
     return False
 
 async def reject_non_member(update: Update) -> None:
-    """Politely guide new students on how to set up their dorm."""
-    if update.effective_message:
-        await update.effective_message.reply_text(
-            "👋 **Hi! I am Dorm Inspector Bot.**\n\n"
-            "I manage weekly cleaning schedules, photo inspections, and fines for university dorm rooms.\n\n"
-            "To use me for your room:\n"
-            "1. Add me to your dorm's Telegram group chat.\n"
-            "2. Send `/setup` in that group.\n"
-            "3. Your roommates can tap the join button to link up!",
-            parse_mode=ParseMode.MARKDOWN
-        )
+    """Politely guide new students on how to set up their dorm or report pending setup."""
+    msg = update.effective_message
+    if not msg:
+        return
+    user = update.effective_user
+    if user:
+        pending_dorms = await db.get_user_dorms(user.id, include_setup=True)
+        setup_dorm = next((d for d in pending_dorms if d.get("status") == "setup"), None)
+        if setup_dorm:
+            d_name = setup_dorm.get("dorm_name") or "Your Dorm"
+            if d_name == "__pending_dorm_name__":
+                d_name = "Your Dorm"
+            await msg.reply_text(
+                f"⏳ **{d_name}** is registered and currently in **setup mode**.\n\n"
+                "Ask your dorm admin to tap **Launch when roster is ready** in `/setup` inside your dorm group once everyone has joined.",
+                parse_mode=ParseMode.MARKDOWN
+            )
+            return
+    await msg.reply_text(
+        "👋 **Hi! I am Dorm Inspector Bot.**\n\n"
+        "I manage weekly cleaning schedules, photo inspections, and fines for university dorm rooms.\n\n"
+        "To use me for your room:\n"
+        "1. Add me to your dorm's Telegram group chat.\n"
+        "2. Send `/setup` in that group.\n"
+        "3. Your roommates can tap the join button to link up!",
+        parse_mode=ParseMode.MARKDOWN
+    )
 
 async def _resolve_user_dorm(user_id: int) -> Optional[Dict[str, Any]]:
     """Resolve a private-chat dorm only when membership or active duty identifies it unambiguously."""

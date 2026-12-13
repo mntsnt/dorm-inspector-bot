@@ -291,5 +291,97 @@ class TestMultiDormPlatform(unittest.IsolatedAsyncioTestCase):
         self.assertNotIn("not a member of this dorm", reply2)
         self.assertIn("8/8 Connected", reply2)
 
+    async def test_group_ai_interaction_does_not_poison_dm_chat_id(self):
+        """AI @mentions or /inspector in a group must never overwrite a user's positive private DM chat_id."""
+        from handlers import ai_chat
+
+        dorm_id = -100666555444
+        uid = 666001
+        await db.create_or_update_dorm(dorm_id, uid, "Keep DM Safe", "2026-12-07", status="active")
+        await db.add_dorm_member(dorm_id, uid, "StudentDM", chat_id=uid, username="student_dm", is_admin=1)
+
+        update = MagicMock()
+        update.effective_chat.id = dorm_id
+        update.effective_chat.type = "supergroup"
+        update.effective_user.id = uid
+        update.effective_user.first_name = "StudentDM"
+        update.effective_user.username = "student_dm"
+        update.effective_message.message_id = 42
+        update.effective_message.text = "@inspector who cleans?"
+        update.effective_message.reply_to_message = None
+        update.effective_message.reply_text = AsyncMock()
+
+        context = MagicMock()
+        context.bot.username = "dorm_inspector_bot"
+        context.bot.id = 999999
+        context.bot.send_chat_action = AsyncMock()
+
+        with patch("handlers.ai_chat.ask_ai", new=AsyncMock(return_value="You are good.")):
+            await ai_chat.handle_ai_mention(update, context)
+
+        self.assertEqual(await db.get_user_chat_id(uid), uid)
+        member = await db.get_dorm_member(dorm_id, uid)
+        self.assertEqual(member["chat_id"], uid)
+
+        # Passing a negative group chat_id to upsert_user never overwrites an existing positive DM chat_id
+        await db.upsert_user(uid, "StudentDM", chat_id=dorm_id, username="student_dm")
+        self.assertEqual(await db.get_user_chat_id(uid), uid)
+
+    async def test_group_migration_to_supergroup_preserves_dorm_data(self):
+        """Upgrading a group to a supergroup migrates dorm, members, pairs, weeks, fines, and history."""
+        from handlers.setup import chat_migrated_handler
+
+        old_id = -555444333
+        new_id = -100555444333
+        u1, u2 = 551001, 551002
+        await db.create_or_update_dorm(old_id, u1, "Tana Dorm", "2026-12-07", status="active", dorm_code="DORM-TANA-1234")
+        await db.add_dorm_member(old_id, u1, "Abebe", chat_id=u1, is_admin=1)
+        await db.add_dorm_member(old_id, u2, "Kebede", chat_id=u2)
+        await db.set_dorm_pairs(old_id, [(u1, u2)])
+        await db.get_or_create_week("2026-12-07", 1, u1, u2, [u1], dorm_id=old_id)
+        await db.create_fines_for_week("2026-12-07", u1, "Abebe", u2, "Kebede", 50, dorm_id=old_id)
+        await db.add_ai_chat_message(old_id, old_id, u1, "Abebe", "user", "hello inspector")
+
+        update = MagicMock()
+        update.effective_chat.id = new_id
+        update.effective_message.migrate_from_chat_id = old_id
+        update.effective_message.migrate_to_chat_id = new_id
+        context = MagicMock()
+
+        await chat_migrated_handler(update, context)
+
+        self.assertIsNone(await db.get_dorm(old_id))
+        migrated = await db.get_dorm(new_id)
+        self.assertIsNotNone(migrated)
+        self.assertEqual(migrated["dorm_name"], "Tana Dorm")
+        self.assertEqual(len(await db.get_dorm_members(new_id)), 2)
+        self.assertEqual(len(await db.get_dorm_pairs(new_id)), 1)
+        self.assertIsNotNone(await db.get_week("2026-12-07", dorm_id=new_id))
+        self.assertEqual(len(await db.get_unpaid_fines_summary(new_id)), 2)
+        self.assertEqual(len(await db.get_recent_ai_chat_history(old_id, dorm_id=new_id)), 1)
+
+    async def test_setup_dorm_member_receives_pending_setup_notice(self):
+        """A student who joined a dorm still in setup gets a helpful setup-pending message instead of 'add me to a group'."""
+        from handlers.commands import status_command
+
+        dorm_id = -100444333222
+        admin_id = 441001
+        await db.create_or_update_dorm(dorm_id, admin_id, "Gondar Block 2", "2026-12-14", status="setup")
+        await db.add_dorm_member(dorm_id, admin_id, "AdminStudent", chat_id=admin_id, is_admin=1)
+
+        update = MagicMock()
+        update.effective_chat.type = "private"
+        update.effective_chat.id = admin_id
+        update.effective_user.id = admin_id
+        update.effective_message.reply_text = AsyncMock()
+        context = MagicMock()
+
+        await status_command(update, context)
+
+        self.assertTrue(update.effective_message.reply_text.called)
+        reply = update.effective_message.reply_text.call_args[0][0]
+        self.assertIn("Gondar Block 2", reply)
+        self.assertIn("setup mode", reply)
+
 if __name__ == "__main__":
     unittest.main()

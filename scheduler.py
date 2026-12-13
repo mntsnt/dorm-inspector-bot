@@ -282,9 +282,10 @@ async def post_group_announcement_safe(
                 new_chat_id = getattr(e1, "migrate_to_chat_id", None)
                 if new_chat_id:
                     logger.info("Chat migrated from %s to %s. Updating...", actual_dorm_id, new_chat_id)
+                    prev_dorm_id = actual_dorm_id
                     actual_dorm_id = new_chat_id
                     try:
-                        await db.update_dorm_settings(dorm_id, dorm_id=new_chat_id)
+                        await db.migrate_dorm_id(prev_dorm_id, new_chat_id)
                     except Exception:
                         pass
 
@@ -303,7 +304,13 @@ async def post_group_announcement_safe(
             errs.append(f"Text-MD(tid={tid}): {e2}")
             new_chat_id = getattr(e2, "migrate_to_chat_id", None)
             if new_chat_id:
+                logger.info("Chat migrated from %s to %s. Updating...", actual_dorm_id, new_chat_id)
+                prev_dorm_id = actual_dorm_id
                 actual_dorm_id = new_chat_id
+                try:
+                    await db.migrate_dorm_id(prev_dorm_id, new_chat_id)
+                except Exception:
+                    pass
 
         # B. Plain text format (recovers from broken markdown tags)
         try:

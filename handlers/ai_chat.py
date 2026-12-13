@@ -140,7 +140,12 @@ async def handle_ai_mention(update: Update, context: ContextTypes.DEFAULT_TYPE) 
         user_name = member["name"]
 
     try:
-        await db.upsert_user(user.id, user_name, chat_id=chat.id, username=user.username)
+        await db.sync_telegram_profile(
+            user.id,
+            user_name,
+            chat_id=None if is_group else chat.id,
+            username=user.username
+        )
     except Exception:
         pass
 
@@ -216,7 +221,12 @@ async def inspector_command(update: Update, context: ContextTypes.DEFAULT_TYPE) 
         user_name = member["name"]
 
     try:
-        await db.upsert_user(user.id, user_name, chat_id=chat.id, username=user.username)
+        await db.sync_telegram_profile(
+            user.id,
+            user_name,
+            chat_id=None if is_group else chat.id,
+            username=user.username
+        )
     except Exception:
         pass
 
