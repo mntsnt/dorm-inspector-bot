@@ -409,6 +409,7 @@ class TestWebStatusDashboard(unittest.IsolatedAsyncioTestCase):
             self.assertIn("no-store", page_resp.headers.get("cache-control", ""))
             self.assertIn("Dorm Inspector Bot Status", page_resp.text)
             self.assertIn("/api/bot-status", page_resp.text)
+            self.assertNotIn('href="/admin"', page_resp.text)
             self.assertNotIn("Private Active Dorm", page_resp.text)
             self.assertNotIn("Super Private Dorm Name", page_resp.text)
             self.assertNotIn("SecretStudentName", page_resp.text)

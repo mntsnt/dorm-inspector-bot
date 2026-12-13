@@ -2400,10 +2400,7 @@ PUBLIC_STATUS_HTML = """<!DOCTYPE html>
 
     <div class="footer">
       <span id="last-updated">Updating...</span>
-      <div style="display:flex;gap:14px;align-items:center;">
-        <a href="/admin">Admin</a>
-        <a href="/">← Open Dorm Portal</a>
-      </div>
+      <a href="/">← Open Dorm Portal</a>
     </div>
   </main>
 
