@@ -586,8 +586,23 @@ def _init_db_sync_locked(db_path: Optional[Path] = None) -> None:
         cursor.execute("UPDATE dorm_members SET chat_id = NULL WHERE chat_id <= 0;")
 
         # Ensure legacy/relocated Dorm Cleaning Schedule row is anchored to canonical supergroup -1002378440774
-        cursor.execute("SELECT dorm_id FROM dorms WHERE dorm_id = -1002378440774 AND status = 'active'")
-        if not cursor.fetchone():
+        cursor.execute("SELECT dorm_id, status, ai_api_key FROM dorms WHERE dorm_id = -1002378440774")
+        canon_row = cursor.fetchone()
+        canon_is_empty_stub = False
+        if canon_row:
+            cursor.execute("SELECT COUNT(*) AS cnt FROM dorm_members WHERE dorm_id = -1002378440774")
+            canon_members = int(cursor.fetchone()["cnt"] or 0)
+            cursor.execute("SELECT 1 FROM weeks WHERE dorm_id = -1002378440774 LIMIT 1")
+            canon_has_weeks = bool(cursor.fetchone())
+            cursor.execute("SELECT 1 FROM fines WHERE dorm_id = -1002378440774 LIMIT 1")
+            canon_has_fines = bool(cursor.fetchone())
+            canon_has_ai = bool((canon_row["ai_api_key"] or "").strip())
+            if canon_row["status"] != "active" and not canon_has_weeks and not canon_has_fines:
+                canon_is_empty_stub = True
+            elif canon_members <= 1 and not canon_has_weeks and not canon_has_fines and not canon_has_ai:
+                canon_is_empty_stub = True
+
+        if not canon_row or canon_is_empty_stub:
             source_gid = None
             cursor.execute(
                 "SELECT dorm_id FROM dorms WHERE dorm_id IN (-2378440774, 2378440774, 0) AND status = 'active' ORDER BY dorm_id ASC LIMIT 1"
@@ -615,48 +630,35 @@ def _init_db_sync_locked(db_path: Optional[Path] = None) -> None:
                     source_gid = int(named_src["dorm_id"])
 
             if source_gid is not None and source_gid != -1002378440774:
-                cursor.execute("SELECT status FROM dorms WHERE dorm_id = -1002378440774")
-                inactive_stub = cursor.fetchone()
-                can_migrate = True
-                if inactive_stub and inactive_stub["status"] != "active":
-                    cursor.execute("SELECT 1 FROM weeks WHERE dorm_id = -1002378440774 LIMIT 1")
-                    has_stub_weeks = bool(cursor.fetchone())
-                    cursor.execute("SELECT 1 FROM fines WHERE dorm_id = -1002378440774 LIMIT 1")
-                    has_stub_fines = bool(cursor.fetchone())
-                    if not has_stub_weeks and not has_stub_fines:
-                        for tbl in ("ai_chat_history", "swap_requests", "dorm_pairs", "dorm_members"):
-                            cursor.execute(f"DELETE FROM {tbl} WHERE dorm_id = -1002378440774")
-                        cursor.execute("DELETE FROM dorms WHERE dorm_id = -1002378440774")
-                    else:
-                        can_migrate = False
-                elif inactive_stub:
-                    can_migrate = False
+                if canon_row and canon_is_empty_stub:
+                    for tbl in ("ai_chat_history", "swap_requests", "dorm_pairs", "dorm_members"):
+                        cursor.execute(f"DELETE FROM {tbl} WHERE dorm_id = -1002378440774")
+                    cursor.execute("DELETE FROM dorms WHERE dorm_id = -1002378440774")
 
-                if can_migrate:
-                    cursor.execute(
-                        "UPDATE dorms SET dorm_id = -1002378440774, updated_at = CURRENT_TIMESTAMP WHERE dorm_id = ?",
-                        (source_gid,),
-                    )
-                    for tbl in ("dorm_members", "dorm_pairs", "weeks", "fines", "swap_requests", "ai_chat_history"):
-                        cursor.execute(f"UPDATE {tbl} SET dorm_id = -1002378440774 WHERE dorm_id = ?", (source_gid,))
-                    cursor.execute("SELECT key, value FROM settings")
-                    for s_row in cursor.fetchall():
-                        sk = s_row["key"]
-                        if not isinstance(sk, str):
-                            continue
-                        new_sk = None
-                        if sk == f"all_connected_{source_gid}":
-                            new_sk = "all_connected_-1002378440774"
-                        elif sk.startswith(f"all_connected_{source_gid}_"):
-                            new_sk = f"all_connected_-1002378440774_{sk[len(f'all_connected_{source_gid}_'):]}"
-                        elif sk.startswith(f"announced_{source_gid}_"):
-                            new_sk = f"announced_-1002378440774_{sk[len(f'announced_{source_gid}_'):]}"
-                        if new_sk:
-                            cursor.execute(
-                                "UPDATE settings SET key = ? WHERE key = ? AND NOT EXISTS (SELECT 1 FROM settings s2 WHERE s2.key = ?)",
-                                (new_sk, sk, new_sk),
-                            )
-                    logger.info("Migrated established Dorm Cleaning Schedule from %s to canonical -1002378440774.", source_gid)
+                cursor.execute(
+                    "UPDATE dorms SET dorm_id = -1002378440774, updated_at = CURRENT_TIMESTAMP WHERE dorm_id = ?",
+                    (source_gid,),
+                )
+                for tbl in ("dorm_members", "dorm_pairs", "weeks", "fines", "swap_requests", "ai_chat_history"):
+                    cursor.execute(f"UPDATE {tbl} SET dorm_id = -1002378440774 WHERE dorm_id = ?", (source_gid,))
+                cursor.execute("SELECT key, value FROM settings")
+                for s_row in cursor.fetchall():
+                    sk = s_row["key"]
+                    if not isinstance(sk, str):
+                        continue
+                    new_sk = None
+                    if sk == f"all_connected_{source_gid}":
+                        new_sk = "all_connected_-1002378440774"
+                    elif sk.startswith(f"all_connected_{source_gid}_"):
+                        new_sk = f"all_connected_-1002378440774_{sk[len(f'all_connected_{source_gid}_'):]}"
+                    elif sk.startswith(f"announced_{source_gid}_"):
+                        new_sk = f"announced_-1002378440774_{sk[len(f'announced_{source_gid}_'):]}"
+                    if new_sk:
+                        cursor.execute(
+                            "UPDATE settings SET key = ? WHERE key = ? AND NOT EXISTS (SELECT 1 FROM settings s2 WHERE s2.key = ?)",
+                            (new_sk, sk, new_sk),
+                        )
+                logger.info("Migrated established Dorm Cleaning Schedule from %s to canonical -1002378440774.", source_gid)
 
         # Clean up legacy variant duplicate rows when canonical supergroup -1002378440774 exists
         cursor.execute("SELECT dorm_id FROM dorms WHERE dorm_id = -1002378440774 AND status = 'active'")

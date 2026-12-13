@@ -696,6 +696,14 @@ class TestMultiDormPlatform(unittest.IsolatedAsyncioTestCase):
             await db.add_dorm_member(relocated_gid, uid, name, chat_id=uid, is_admin=1 if idx == 0 else 0)
         await db.set_dorm_ai_key(relocated_gid, "gsk_recoveredKey987654")
         await db.get_or_create_week("2026-11-23", 1, member_ids[0], member_ids[1], [member_ids[2]], dorm_id=relocated_gid)
+        # Also simulate an empty active stub created at -1002378440774 before recovery ran
+        await db.create_or_update_dorm(
+            dorm_id=canonical_gid,
+            admin_id=admin_uid,
+            dorm_name="Our Dorm",
+            start_date="2026-12-14",
+            status="active",
+        )
 
         with patch.object(config, "DEFAULT_GROUP_ID", 0), patch.object(config, "GROUP_ID", 0), patch.object(config, "ADMIN_ID", 0):
             await db.init_db()
