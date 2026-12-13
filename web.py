@@ -1103,25 +1103,34 @@ DASHBOARD_HTML = """<!DOCTYPE html>
     }
     .card-scene {
       perspective: 1200px;
+      width: 100%;
     }
     .mastercard-3d {
       position: relative;
       width: 100%;
       max-width: 440px;
-      aspect-ratio: 1.586 / 1;
+      min-height: 204px;
       background: radial-gradient(circle at 35% 25%, #181818 0%, #070707 70%, #000000 100%);
       border: 1px solid rgba(255, 255, 255, 0.28);
       border-radius: 18px;
-      padding: 22px 26px;
+      padding: 16px 18px;
       display: flex;
       flex-direction: column;
       justify-content: space-between;
+      gap: 10px;
       box-shadow: 0 25px 50px -15px rgba(0, 0, 0, 0.95), 0 0 1px 1px rgba(255, 255, 255, 0.1);
       transform-style: preserve-3d;
       transition: transform 0.12s ease-out, box-shadow 0.2s ease-out;
       cursor: pointer;
       overflow: hidden;
       user-select: none;
+    }
+    @media (min-width: 640px) {
+      .mastercard-3d {
+        aspect-ratio: 1.586 / 1;
+        padding: 22px 26px;
+        gap: 0;
+      }
     }
     .mastercard-3d:hover {
       border-color: rgba(255, 255, 255, 0.55);
@@ -1137,14 +1146,21 @@ DASHBOARD_HTML = """<!DOCTYPE html>
       transition: opacity 0.2s ease-out;
     }
     .emv-chip {
-      width: 46px;
-      height: 36px;
+      width: 38px;
+      height: 29px;
       background: linear-gradient(135deg, #e0e0e0 0%, #888888 50%, #d0d0d0 100%);
       border: 1px solid rgba(255, 255, 255, 0.7);
       border-radius: 7px;
       position: relative;
       overflow: hidden;
+      flex-shrink: 0;
       box-shadow: inset 0 1px 2px rgba(255, 255, 255, 0.9), inset 0 -1px 2px rgba(0, 0, 0, 0.6);
+    }
+    @media (min-width: 640px) {
+      .emv-chip {
+        width: 46px;
+        height: 36px;
+      }
     }
     .chip-line-h {
       position: absolute;
@@ -1321,56 +1337,56 @@ DASHBOARD_HTML = """<!DOCTYPE html>
     <div class="grid grid-cols-1 lg:grid-cols-12 gap-3 flex-shrink-0">
       
       <!-- 3D MasterCard Interactive Component (Cols 1-6) -->
-      <div class="lg:col-span-6 flex items-center justify-center p-2 card-scene">
+      <div class="lg:col-span-6 flex items-center justify-center p-1 sm:p-2 card-scene">
         <div id="mastercard" class="mastercard-3d">
           <div id="card-glare" class="card-glare"></div>
 
           <!-- Card Top: Chip + Contactless + Brand -->
-          <div class="flex items-center justify-between">
-            <div class="flex items-center gap-3">
+          <div class="flex items-start justify-between gap-2">
+            <div class="flex items-center gap-2 sm:gap-3 flex-shrink-0">
               <div class="emv-chip">
                 <div class="chip-line-h"></div>
                 <div class="chip-line-v"></div>
                 <div class="chip-core"></div>
               </div>
-              <svg class="w-5 h-5 text-white/60" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">
+              <svg class="w-4 h-4 sm:w-5 sm:h-5 text-white/60" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">
                 <path d="M8.5 16.5a5 5 0 010-9" stroke-linecap="round"/>
                 <path d="M12 19a8.5 8.5 0 000-14" stroke-linecap="round"/>
                 <path d="M15.5 21.5a12 12 0 000-19" stroke-linecap="round"/>
               </svg>
             </div>
-            <div class="text-right">
-              <span class="text-[9px] tracking-[0.25em] font-mono text-white/50 uppercase block">INSPECTOR CARD</span>
-              <span id="card-dorm-name" class="text-xs font-bold tracking-wider text-white uppercase truncate block max-w-[180px]">DORM-101</span>
+            <div class="text-right min-w-0 flex-1">
+              <span class="text-[8px] sm:text-[9px] tracking-[0.2em] sm:tracking-[0.25em] font-mono text-white/50 uppercase block">INSPECTOR CARD</span>
+              <span id="card-dorm-name" class="text-[11px] sm:text-xs font-bold tracking-wider text-white uppercase break-words leading-tight block">DORM-101</span>
             </div>
           </div>
 
           <!-- Card Center: Embossed Dorm Code Number -->
-          <div class="my-auto py-2">
+          <div class="my-auto py-1 sm:py-2 min-w-0">
             <div class="text-[8px] tracking-[0.2em] text-white/40 uppercase font-mono mb-1">DORM IDENTIFIER</div>
-            <div id="card-number-display" class="font-mono text-lg sm:text-xl tracking-[0.22em] text-white font-extrabold filter drop-shadow">
+            <div id="card-number-display" class="font-mono text-sm sm:text-xl tracking-[0.11em] sm:tracking-[0.22em] text-white font-extrabold filter drop-shadow break-words leading-snug">
               •••• •••• •••• DORM
             </div>
           </div>
 
           <!-- Card Bottom: Cleaners, Expiry, MasterCard Emblem -->
-          <div class="flex items-end justify-between">
-            <div class="space-y-0.5">
+          <div class="flex items-end justify-between gap-3">
+            <div class="space-y-0.5 min-w-0 flex-1">
               <div class="text-[8px] tracking-[0.2em] text-white/40 uppercase font-mono">CURRENT DUTY</div>
-              <div id="card-cleaners-display" class="font-mono text-xs sm:text-sm font-bold text-white tracking-wider uppercase truncate max-w-[220px]">
+              <div id="card-cleaners-display" class="font-mono text-xs sm:text-sm font-bold text-white tracking-wide sm:tracking-wider uppercase break-words leading-snug">
                 LOADING...
               </div>
-              <div class="flex items-center gap-3 pt-0.5 text-[9px] font-mono text-white/60">
+              <div class="flex flex-wrap items-center gap-x-3 gap-y-0.5 pt-0.5 text-[9px] font-mono text-white/60">
                 <span>EXP: <strong class="text-white" id="card-expiry-display">FRI 20:00</strong></span>
                 <span>STATE: <strong class="text-white" id="card-status-display">ON DUTY</strong></span>
               </div>
             </div>
 
             <!-- Monochrome MasterCard Logo (Interlocking Circles) -->
-            <div class="flex items-center">
-              <div class="relative flex items-center w-12 h-8">
-                <div class="w-7 h-7 rounded-full bg-white opacity-85 absolute left-0 shadow-sm"></div>
-                <div class="w-7 h-7 rounded-full border-2 border-white bg-black/60 absolute right-0 backdrop-blur-xs"></div>
+            <div class="flex items-center flex-shrink-0">
+              <div class="relative flex items-center w-10 h-6 sm:w-12 sm:h-8">
+                <div class="w-6 h-6 sm:w-7 sm:h-7 rounded-full bg-white opacity-85 absolute left-0 shadow-sm"></div>
+                <div class="w-6 h-6 sm:w-7 sm:h-7 rounded-full border-2 border-white bg-black/60 absolute right-0 backdrop-blur-xs"></div>
               </div>
             </div>
           </div>

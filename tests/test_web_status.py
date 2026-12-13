@@ -75,6 +75,8 @@ class TestWebStatusDashboard(unittest.IsolatedAsyncioTestCase):
             self.assertIn("Dorm Inspector • Live Status Dashboard", response.text)
             self.assertIn("stat-dorms", response.text)
             self.assertIn("stat-members", response.text)
+            self.assertIn("min-height: 204px;", response.text)
+            self.assertIn("text-sm sm:text-xl tracking-[0.11em] sm:tracking-[0.22em]", response.text)
 
     async def test_health_check_endpoints(self):
         """GET /health and /api/health return 200 healthy status."""
