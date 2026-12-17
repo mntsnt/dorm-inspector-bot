@@ -708,6 +708,161 @@ def _dorm_has_history_sync(dorm_id: int) -> bool:
 async def dorm_has_history(dorm_id: int) -> bool:
     return await asyncio.to_thread(_dorm_has_history_sync, dorm_id)
 
+def _reconstruct_dorm_pairs_for_dorm_sync(conn: Any, dorm_id: int) -> List[Tuple[int, int, int]]:
+    """
+    Reconstruct missing dorm_pairs for an active dorm without altering historical rotation order.
+    Preserves existing rotation order recorded in `weeks`, then appends remaining active members.
+    Never overwrites existing dorm_pairs rows.
+    """
+    cursor = conn.cursor()
+    cursor.execute("SELECT 1 FROM dorm_pairs WHERE dorm_id = ? LIMIT 1", (dorm_id,))
+    if cursor.fetchone():
+        return []
+
+    cursor.execute("SELECT status, cleaners_per_week FROM dorms WHERE dorm_id = ?", (dorm_id,))
+    d_row = cursor.fetchone()
+    if not d_row or d_row["status"] != "active":
+        return []
+
+    cursor.execute(
+        """
+        SELECT user_id, pair_number
+        FROM dorm_members
+        WHERE dorm_id = ?
+        ORDER BY COALESCE(pair_number, 999999) ASC, joined_at ASC, user_id ASC
+        """,
+        (dorm_id,),
+    )
+    member_rows = [dict(r) for r in cursor.fetchall()]
+    if not member_rows:
+        return []
+
+    valid_member_ids = [int(r["user_id"]) for r in member_rows]
+    valid_set = set(valid_member_ids)
+    team_size = int(d_row["cleaners_per_week"] or 2)
+    if team_size not in (1, 2, 3):
+        team_size = 2
+    team_size = min(team_size, len(valid_member_ids))
+
+    # Build swap reversal map per week so temporary one-week swaps don't distort canonical pairs
+    swaps_by_week: Dict[str, List[Tuple[int, int]]] = {}
+    cursor.execute(
+        "SELECT week_start, requester_id, target_id FROM swap_requests WHERE dorm_id = ? AND status = 'accepted' ORDER BY id DESC",
+        (dorm_id,),
+    )
+    for sw in cursor.fetchall():
+        ws = sw["week_start"]
+        if ws:
+            swaps_by_week.setdefault(ws, []).append((int(sw["requester_id"]), int(sw["target_id"])))
+
+    teams: List[Tuple[int, int, int]] = []
+    seen_members: Set[int] = set()
+
+    # 1. Reconstruct historical pairs in exact week order from `weeks`
+    cursor.execute(
+        """
+        SELECT week_start, cleaner1_id, cleaner2_id, cleaner3_id
+        FROM weeks
+        WHERE dorm_id = ?
+        ORDER BY week_number ASC, week_start ASC
+        """,
+        (dorm_id,),
+    )
+    for wk_row in cursor.fetchall():
+        wk = dict(wk_row)
+        wk_cleaners = [
+            int(cid) for cid in (wk.get("cleaner1_id") or 0, wk.get("cleaner2_id") or 0, wk.get("cleaner3_id") or 0) if cid
+        ]
+        for req_id, tgt_id in swaps_by_week.get(wk["week_start"], []):
+            if tgt_id in wk_cleaners and req_id not in wk_cleaners:
+                wk_cleaners = [req_id if x == tgt_id else x for x in wk_cleaners]
+
+        unassigned = []
+        for cid in wk_cleaners:
+            if cid in valid_set and cid not in seen_members and cid not in unassigned:
+                unassigned.append(cid)
+
+        if len(unassigned) >= team_size or (unassigned and len(wk_cleaners) == len(unassigned)):
+            teams.append((
+                unassigned[0] if len(unassigned) > 0 else 0,
+                unassigned[1] if len(unassigned) > 1 else 0,
+                unassigned[2] if len(unassigned) > 2 else 0,
+            ))
+            seen_members.update(unassigned)
+
+    # 2. Group remaining active members (preserving any saved pair_number groups first)
+    by_saved_pair: Dict[int, List[int]] = {}
+    no_pair_num: List[int] = []
+    for r in member_rows:
+        uid = int(r["user_id"])
+        if uid in seen_members:
+            continue
+        pnum = r.get("pair_number")
+        if pnum and int(pnum) > 0:
+            by_saved_pair.setdefault(int(pnum), []).append(uid)
+        else:
+            no_pair_num.append(uid)
+
+    leftovers: List[int] = []
+    for pnum in sorted(by_saved_pair.keys()):
+        grp = by_saved_pair[pnum]
+        if len(grp) == team_size and team_size in (1, 2, 3):
+            teams.append((
+                grp[0],
+                grp[1] if len(grp) > 1 else 0,
+                grp[2] if len(grp) > 2 else 0,
+            ))
+            seen_members.update(grp)
+        else:
+            leftovers.extend(grp)
+    leftovers.extend(no_pair_num)
+
+    if leftovers:
+        if team_size == 1:
+            for uid in leftovers:
+                teams.append((uid, 0, 0))
+        elif team_size == 2:
+            if len(leftovers) % 2 != 0:
+                if len(leftovers) == 3:
+                    teams.append((leftovers[0], leftovers[1], leftovers[2]))
+                else:
+                    for i in range(0, len(leftovers) - 3, 2):
+                        teams.append((leftovers[i], leftovers[i + 1], 0))
+                    teams.append((leftovers[-3], leftovers[-2], leftovers[-1]))
+            else:
+                for i in range(0, len(leftovers), 2):
+                    teams.append((leftovers[i], leftovers[i + 1], 0))
+        else:
+            for i in range(0, len(leftovers), 3):
+                chunk = leftovers[i:i + 3]
+                teams.append((
+                    chunk[0],
+                    chunk[1] if len(chunk) > 1 else 0,
+                    chunk[2] if len(chunk) > 2 else 0,
+                ))
+
+    if not teams:
+        return []
+
+    for idx, (c1, c2, c3) in enumerate(teams, start=1):
+        conn.execute(
+            """
+            INSERT INTO dorm_pairs (dorm_id, pair_number, cleaner1_id, cleaner2_id, cleaner3_id)
+            VALUES (?, ?, ?, ?, ?)
+            ON CONFLICT(dorm_id, pair_number) DO NOTHING;
+            """,
+            (dorm_id, idx, c1, c2, c3),
+        )
+        active_ids = [uid for uid in (c1, c2, c3) if uid]
+        if active_ids:
+            qmarks = ",".join("?" for _ in active_ids)
+            conn.execute(
+                f"UPDATE dorm_members SET pair_number = ? WHERE dorm_id = ? AND user_id IN ({qmarks})",
+                (idx, dorm_id, *active_ids),
+            )
+    logger.info("Reconstructed %d missing rotation pair(s) for active dorm %s.", len(teams), dorm_id)
+    return teams
+
 def _reconcile_established_dorms_sync(conn: Any) -> None:
     """
     Preserve schedule continuity for dorms with prior cleaning activity:
@@ -763,6 +918,9 @@ def _reconcile_established_dorms_sync(conn: Any) -> None:
     for dorm in dorms:
         d_id = int(dorm["dorm_id"])
         cur_start = (dorm.get("start_date") or "").strip()
+
+        if dorm.get("status") == "active":
+            _reconstruct_dorm_pairs_for_dorm_sync(conn, d_id)
 
         cursor.execute(
             "SELECT MIN(week_start) AS earliest FROM weeks WHERE dorm_id = ? AND week_start IS NOT NULL AND week_start != ''",
@@ -2164,8 +2322,13 @@ def _get_dorm_pairs_sync(dorm_id: int) -> List[Dict[str, Any]]:
         if dorm_id in (default_gid, getattr(config, "GROUP_ID", 0), 0):
             _seed_default_dorm_sync()
             cursor.execute("SELECT * FROM dorm_pairs WHERE dorm_id = ? ORDER BY pair_number ASC", (dorm_id,))
-            return [dict(r) for r in cursor.fetchall()]
-        return []
+            rows = cursor.fetchall()
+            if rows:
+                return [dict(r) for r in rows]
+        _reconstruct_dorm_pairs_for_dorm_sync(conn, dorm_id)
+        conn.commit()
+        cursor.execute("SELECT * FROM dorm_pairs WHERE dorm_id = ? ORDER BY pair_number ASC", (dorm_id,))
+        return [dict(r) for r in cursor.fetchall()]
 
 async def get_dorm_pairs(dorm_id: Optional[int] = None) -> List[Dict[str, Any]]:
     resolved_id = _resolve_dorm_id(dorm_id)

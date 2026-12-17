@@ -736,5 +736,134 @@ class TestMultiDormPlatform(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(mock_openai.call_args[0][0], "gsk_recoveredKey987654")
             self.assertEqual(grp_upd.effective_message.reply_text.call_args[0][0], "Recovered and online!")
 
+    async def test_missing_pairs_reconstruct_preserving_history_and_trigger_current_week(self):
+        """Missing dorm_pairs reconstruct in historical week order so missed current week announces Ahmed & Yonatan immediately."""
+        from datetime import date, datetime
+        from scheduler import monitor_and_fallback_job
+
+        dorm_id = -1002378440774
+        members_seed = [
+            (1677783364, "Ahmed", 0, 0),
+            (6163528558, "Mintesnot", 1, 29),
+            (7220854785, "Bilisuma", 1, 25),
+            (1434634789, "Dawit", 0, 0),
+            (6764559285, "Zeftret", 0, 0),
+            (1359460823, "Hassan", 0, 34),
+            (5625992953, "Yonatan", 0, 5),
+            (1758752115, "Nahom", 0, 25),
+        ]
+
+        await db.create_or_update_dorm(
+            dorm_id=dorm_id,
+            admin_id=6163528558,
+            dorm_name="Dorm Cleaning Schedule",
+            topic_id=2031,
+            start_date="2026-11-23",
+            status="active",
+            dorm_code="DORM-4WFA-TLDX",
+        )
+        for uid, name, is_adm, tsidat in members_seed:
+            await db.add_dorm_member(dorm_id, uid, name, chat_id=uid, is_admin=is_adm)
+            if tsidat:
+                await db.add_tsidat_tokens(dorm_id, uid, tsidat)
+
+        # Weeks 1-3 history & Dawit/Zeftret 50 ETB fines, while dorm_pairs is empty
+        with db._get_connection() as conn:
+            conn.execute("DELETE FROM dorm_pairs WHERE dorm_id = ?", (dorm_id,))
+            conn.execute(
+                "INSERT INTO weeks (dorm_id, week_start, week_number, cleaner1_id, cleaner2_id, approver_id, announced, final_status, rating) VALUES (?, '2026-11-23', 1, 7220854785, 1758752115, 6163528558, 1, 'completed', 5)",
+                (dorm_id,),
+            )
+            conn.execute(
+                "INSERT INTO weeks (dorm_id, week_start, week_number, cleaner1_id, cleaner2_id, approver_id, announced, final_status, rating) VALUES (?, '2026-11-30', 2, 1359460823, 6163528558, 7220854785, 1, 'completed', 5)",
+                (dorm_id,),
+            )
+            conn.execute(
+                "INSERT INTO weeks (dorm_id, week_start, week_number, cleaner1_id, cleaner2_id, approver_id, announced, final_status, rating) VALUES (?, '2026-12-07', 3, 1434634789, 6764559285, 1758752115, 1, 'fined', 5)",
+                (dorm_id,),
+            )
+            conn.execute(
+                "INSERT INTO fines (dorm_id, week_start, user_id, user_name, amount, status) VALUES (?, '2026-12-07', 1434634789, 'Dawit', 50, 'unpaid')",
+                (dorm_id,),
+            )
+            conn.execute(
+                "INSERT INTO fines (dorm_id, week_start, user_id, user_name, amount, status) VALUES (?, '2026-12-07', 6764559285, 'Zeftret', 50, 'unpaid')",
+                (dorm_id,),
+            )
+            conn.commit()
+
+        # Simulate container without members.json -> init_db reconstructs exact 4-pair sequence
+        with (
+            patch.object(config, "MEMBERS", []),
+            patch.object(config, "PAIRS", []),
+            patch.object(config, "GROUP_ID", 0),
+            patch.object(config, "DEFAULT_GROUP_ID", 0),
+        ):
+            await db.init_db()
+
+        pairs = await db.get_dorm_pairs(dorm_id)
+        self.assertEqual(len(pairs), 4)
+        self.assertEqual((pairs[0]["cleaner1_id"], pairs[0]["cleaner2_id"]), (7220854785, 1758752115))  # Bilisuma & Nahom
+        self.assertEqual((pairs[1]["cleaner1_id"], pairs[1]["cleaner2_id"]), (1359460823, 6163528558))  # Hassan & Mintesnot
+        self.assertEqual((pairs[2]["cleaner1_id"], pairs[2]["cleaner2_id"]), (1434634789, 6764559285))  # Dawit & Zeftret
+        self.assertEqual((pairs[3]["cleaner1_id"], pairs[3]["cleaner2_id"]), (1677783364, 5625992953))  # Ahmed & Yonatan
+
+        # On Thursday Dec 17 2026, monitor_and_fallback_job immediately announces Week 4 (Ahmed & Yonatan, Friday 8:00 PM)
+        thursday_now = datetime(2026, 12, 17, 11, 0, tzinfo=config.TIMEZONE)
+        ctx = MagicMock()
+        ctx.bot.send_message = AsyncMock()
+        ctx.bot.send_photo = AsyncMock()
+
+        with (
+            patch("config.get_current_time", return_value=thursday_now),
+            patch("config.get_current_date", return_value=date(2026, 12, 17)),
+            patch("scheduler.post_group_announcement_safe", new_callable=AsyncMock, return_value=(True, "ok")) as mock_group_post,
+        ):
+            await monitor_and_fallback_job(ctx)
+
+        mock_group_post.assert_awaited_once()
+        posted_text = mock_group_post.call_args[0][3]
+        self.assertIn("Week 4", posted_text)
+        self.assertIn("Ahmed & Yonatan", posted_text)
+        self.assertIn("Friday 8:00 PM", posted_text)
+
+        week4 = await db.get_week("2026-12-14", dorm_id=dorm_id)
+        self.assertIsNotNone(week4)
+        self.assertEqual(week4["week_number"], 4)
+        self.assertEqual(week4["announced"], 1)
+        self.assertEqual((week4["cleaner1_id"], week4["cleaner2_id"]), (1677783364, 5625992953))
+        self.assertNotIn(week4["approver_id"], (1677783364, 5625992953))
+
+        # Validate leaderboard, unpaid fines, roles, and history remain 100% unchanged
+        fines = await db.get_unpaid_fines_summary(dorm_id)
+        fines_map = {f["user_name"]: f["total_unpaid"] for f in fines}
+        self.assertEqual(fines_map, {"Dawit": 50, "Zeftret": 50})
+
+        lb = await db.get_tsidat_leaderboard(dorm_id)
+        lb_map = {row["name"]: row["tsidat_balance"] for row in lb}
+        self.assertEqual(
+            lb_map,
+            {"Hassan": 34, "Mintesnot": 29, "Bilisuma": 25, "Nahom": 25, "Yonatan": 5, "Ahmed": 0, "Dawit": 0, "Zeftret": 0},
+        )
+
+        members_after = await db.get_dorm_members(dorm_id)
+        admin_ids = sorted(m["user_id"] for m in members_after if m["is_admin"] == 1)
+        self.assertEqual(admin_ids, [6163528558, 7220854785])
+        self.assertEqual(len(await db.get_history(limit=10, dorm_id=dorm_id)), 4)
+
+        # Next week (Monday Dec 21 08:05) cycles directly to Week 5 (Bilisuma & Nahom) without skipping
+        next_monday_now = datetime(2026, 12, 21, 8, 5, tzinfo=config.TIMEZONE)
+        with (
+            patch("config.get_current_time", return_value=next_monday_now),
+            patch("config.get_current_date", return_value=date(2026, 12, 21)),
+            patch("scheduler.post_group_announcement_safe", new_callable=AsyncMock, return_value=(True, "ok")) as mock_week5_post,
+        ):
+            await monitor_and_fallback_job(ctx)
+
+        mock_week5_post.assert_awaited_once()
+        week5_text = mock_week5_post.call_args[0][3]
+        self.assertIn("Week 5", week5_text)
+        self.assertIn("Bilisuma & Nahom", week5_text)
+
 if __name__ == "__main__":
     unittest.main()

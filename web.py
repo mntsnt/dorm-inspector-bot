@@ -498,6 +498,39 @@ async def admin_clear_dorm_ai_key(request: Request, dorm_id: int) -> Dict[str, A
     await db.set_dorm_ai_key(dorm_id, None)
     return {"ok": True, "dorm_id": dorm_id}
 
+@app.post("/api/admin/dorms/{dorm_id}/announce-week", response_class=JSONResponse)
+async def admin_announce_dorm_week(request: Request, dorm_id: int) -> Dict[str, Any]:
+    """Activate current week (if pending future Monday with no weeks) and push its announcement now."""
+    _check_same_origin(request)
+    _require_platform_admin(request)
+    dorm = await db.get_dorm(dorm_id)
+    if not dorm:
+        raise HTTPException(status_code=404, detail="Dorm not found.")
+
+    telegram_bot = getattr(app.state, "telegram_bot", None)
+    if not telegram_bot:
+        raise HTTPException(status_code=503, detail="Bot connection is not active on this server.")
+
+    pairs = await db.get_dorm_pairs(dorm_id)
+    members = await db.get_dorm_members(dorm_id)
+    if not pairs or not members:
+        raise HTTPException(status_code=409, detail="Dorm has no configured cleaning pairs or members.")
+
+    current_monday = config.get_monday_of_week(config.get_current_date()).isoformat()
+    cur_start = (dorm.get("start_date") or "").strip()
+    if dorm.get("status") != "active":
+        await db.update_dorm_status(dorm_id, "active")
+    if not cur_start or cur_start > current_monday:
+        history = await db.get_history(limit=1, dorm_id=dorm_id)
+        if not history:
+            await db.update_dorm_settings(dorm_id, start_date=current_monday)
+
+    from scheduler import send_dorm_announcement
+    sent, detail = await send_dorm_announcement(SimpleNamespace(bot=telegram_bot), dorm_id)
+    if not sent:
+        raise HTTPException(status_code=409, detail=detail)
+    return {"ok": True, "dorm_id": dorm_id, "detail": detail}
+
 @app.delete("/api/admin/dorms/{dorm_id}", response_class=JSONResponse)
 async def admin_delete_dorm(request: Request, dorm_id: int) -> Dict[str, Any]:
     """Permanently remove a dorm and its dorm-scoped records."""
@@ -3565,6 +3598,7 @@ ADMIN_HTML = """<!DOCTYPE html>
               <div class="row-actions">
                 <a class="btn btn-xs" href="${portalUrl}" target="_blank" rel="noopener">Open</a>
                 <button class="btn btn-xs" onclick="inspectDormMembers(${d.dorm_id})">Members</button>
+                <button class="btn btn-xs" onclick="runDormAction(${d.dorm_id}, 'announce')">Announce Week</button>
                 <button class="btn btn-xs" onclick="runDormAction(${d.dorm_id}, 'rotate')">New Code</button>
                 ${d.unpaid_fines_etb > 0 ? `<button class="btn btn-xs" onclick="runDormAction(${d.dorm_id}, 'clear_fines')">Clear Fines</button>` : ''}
                 ${d.has_ai_key ? `<button class="btn btn-xs" onclick="runDormAction(${d.dorm_id}, 'clear_ai')">Remove AI</button>` : ''}
@@ -3731,12 +3765,14 @@ ADMIN_HTML = """<!DOCTYPE html>
       const dorm = (adminData && adminData.dorms || []).find(d => d.dorm_id === dormId);
       const label = dorm ? `${dorm.dorm_name} (${dorm.dorm_code})` : `Dorm ${dormId}`;
 
+      if (action === 'announce' && !confirm(`Trigger this week's Telegram announcement immediately for ${label}?`)) return;
       if (action === 'rotate' && !confirm(`Generate a new dorm code for ${label}? Existing code links will stop working.`)) return;
       if (action === 'clear_fines' && !confirm(`Mark all unpaid fines as paid for ${label}?`)) return;
       if (action === 'clear_ai' && !confirm(`Remove custom AI key for ${label}?`)) return;
       if (action === 'delete' && !confirm(`PERMANENTLY DELETE ${label} (${dorm ? dorm.member_count : 0} members)? This cannot be undone.`)) return;
 
       const endpoints = {
+        announce: { url: `/api/admin/dorms/${dormId}/announce-week`, method: 'POST' },
         rotate: { url: `/api/admin/dorms/${dormId}/rotate-code`, method: 'POST' },
         clear_fines: { url: `/api/admin/dorms/${dormId}/clear-fines`, method: 'POST' },
         clear_ai: { url: `/api/admin/dorms/${dormId}/clear-ai`, method: 'POST' },
@@ -3755,7 +3791,8 @@ ADMIN_HTML = """<!DOCTYPE html>
         const payload = await res.json();
         if (!res.ok) throw new Error(payload.detail || 'Action failed.');
 
-        if (action === 'rotate') showAdminToast(`New dorm code for ${dorm ? dorm.dorm_name : dormId}: ${payload.dorm_code}`);
+        if (action === 'announce') showAdminToast(payload.detail || `Week announced for ${label}.`);
+        else if (action === 'rotate') showAdminToast(`New dorm code for ${dorm ? dorm.dorm_name : dormId}: ${payload.dorm_code}`);
         else if (action === 'clear_fines') showAdminToast(`Cleared ${payload.cleared_count} unpaid fine record(s) for ${label}.`);
         else if (action === 'clear_ai') showAdminToast(`Removed custom AI key for ${label}.`);
         else if (action === 'delete') {

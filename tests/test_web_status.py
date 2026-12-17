@@ -769,5 +769,45 @@ class TestWebStatusDashboard(unittest.IsolatedAsyncioTestCase):
         overview = await self.client.get("/api/admin/overview", headers=admin_headers)
         self.assertNotIn(888099, [u["user_id"] for u in overview.json()["standalone_users"]])
 
+    async def test_admin_announce_week_triggers_current_week_immediately(self):
+        """Admin announce-week starts future-scheduled active dorm immediately and blocks duplicate sends."""
+        from unittest.mock import AsyncMock
+
+        dorm_id = -100112233445
+        await db.create_or_update_dorm(
+            dorm_id=dorm_id,
+            admin_id=99001,
+            dorm_name="Upcoming Dorm",
+            start_date="2026-12-21",
+            status="active",
+            dorm_code="DORM-ANNO-1234",
+        )
+        await db.add_dorm_member(dorm_id, 99001, "Alice", chat_id=99001, is_admin=1)
+        await db.add_dorm_member(dorm_id, 99002, "Bob", chat_id=99002)
+        await db.add_dorm_member(dorm_id, 99003, "Carol", chat_id=99003)
+        await db.add_dorm_member(dorm_id, 99004, "Dan", chat_id=99004)
+        await db.set_dorm_pairs(dorm_id, [(99001, 99002), (99003, 99004)])
+
+        admin_headers = {"Origin": "http://test", **self._auth_headers(config.ADMIN_ID)}
+
+        fake_bot = AsyncMock()
+        orig_bot = getattr(web.app.state, "telegram_bot", None)
+        web.app.state.telegram_bot = fake_bot
+        try:
+            with patch("config.get_current_date", return_value=date(2026, 12, 17)), \
+                 patch("scheduler.post_group_announcement_safe", new_callable=AsyncMock, return_value=(True, "ok")) as mock_post:
+                resp = await self.client.post(f"/api/admin/dorms/{dorm_id}/announce-week", headers=admin_headers, json={})
+                self.assertEqual(resp.status_code, 200)
+                self.assertIn("Week 1", resp.json()["detail"])
+                mock_post.assert_awaited_once()
+                self.assertIn("Alice & Bob", mock_post.call_args[0][3])
+
+                # Calling again in same week returns 409 without reposting
+                dup_resp = await self.client.post(f"/api/admin/dorms/{dorm_id}/announce-week", headers=admin_headers, json={})
+                self.assertEqual(dup_resp.status_code, 409)
+                self.assertEqual(mock_post.await_count, 1)
+        finally:
+            web.app.state.telegram_bot = orig_bot
+
 if __name__ == "__main__":
     unittest.main()

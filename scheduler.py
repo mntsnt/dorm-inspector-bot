@@ -147,6 +147,15 @@ def get_effective_cleaners(
         cleaner_display = f"{', '.join(cleaner_names[:-1])} & {cleaner_names[-1]}"
     return cleaner_ids, cleaner_names, cleaner_display, cleaner_pairs
 
+def _localize_dt(target_date: date, target_time: Any) -> datetime:
+    """Combine date and naive/aware time into config.TIMEZONE safely (works for ZoneInfo and pytz)."""
+    naive_time = target_time.replace(tzinfo=None)
+    naive_dt = datetime.combine(target_date, naive_time)
+    tz = config.TIMEZONE
+    if hasattr(tz, "localize"):
+        return tz.localize(naive_dt)
+    return naive_dt.replace(tzinfo=tz)
+
 def _week_has_cleaning_activity(week_record: Optional[Dict[str, Any]]) -> bool:
     if not week_record:
         return False
@@ -777,8 +786,7 @@ async def monitor_and_fallback_job(context: ContextTypes.DEFAULT_TYPE) -> None:
                 continue
 
             # 1. Catch missed Monday announcement
-            announce_naive_time = config.ANNOUNCE_TIME.replace(tzinfo=None)
-            announce_target = datetime.combine(week_info.monday_date, announce_naive_time).replace(tzinfo=config.TIMEZONE)
+            announce_target = _localize_dt(week_info.monday_date, config.ANNOUNCE_TIME)
 
             if now >= announce_target:
                 is_done = _week_has_cleaning_activity(week_record)
@@ -807,8 +815,7 @@ async def monitor_and_fallback_job(context: ContextTypes.DEFAULT_TYPE) -> None:
                 continue
 
             # 4. Close missed cleaning at Friday 8 PM; submitted proof gets a review prompt.
-            check_naive_time = config.CHECK_TIME.replace(tzinfo=None)
-            check_target = datetime.combine(week_info.friday_date, check_naive_time).replace(tzinfo=config.TIMEZONE)
+            check_target = _localize_dt(week_info.friday_date, config.CHECK_TIME)
 
             if now >= check_target and week_record.get("final_status") == "pending":
                 logger.info("Friday deadline reached for dorm %s, week %s. Closing unapproved duty...", dorm_id, week_info.week_start)
