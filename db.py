@@ -3297,6 +3297,25 @@ def _get_connected_user_ids_sync() -> List[int]:
 async def get_connected_user_ids() -> List[int]:
     return await asyncio.to_thread(_get_connected_user_ids_sync)
 
+
+def _get_broadcast_dm_chat_ids_sync() -> List[int]:
+    """Return distinct valid private Telegram DM chat IDs across users and active dorm members."""
+    with _get_connection() as conn:
+        cursor = conn.cursor()
+        cursor.execute("""
+            SELECT DISTINCT chat_id FROM users WHERE chat_id IS NOT NULL AND chat_id > 0
+            UNION
+            SELECT DISTINCT dm.chat_id
+            FROM dorm_members dm
+            JOIN dorms d ON d.dorm_id = dm.dorm_id
+            WHERE d.status = 'active' AND dm.chat_id IS NOT NULL AND dm.chat_id > 0
+        """)
+        return [int(row["chat_id"]) for row in cursor.fetchall() if row["chat_id"]]
+
+
+async def get_broadcast_dm_chat_ids() -> List[int]:
+    return await asyncio.to_thread(_get_broadcast_dm_chat_ids_sync)
+
 def _get_setting_sync(key: str) -> Optional[str]:
     with _get_connection() as conn:
         cursor = conn.cursor()

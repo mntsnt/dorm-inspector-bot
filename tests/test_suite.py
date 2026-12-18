@@ -3661,7 +3661,19 @@ class TestDormInspectorBot(unittest.IsolatedAsyncioTestCase):
         ctx = MagicMock()
         ctx.args = ["gsk_test_model_123456", "llama-3.3-70b-versatile"]
 
-        await admin.set_ai_key_command(upd, ctx)
+        with patch(
+            "services.ai_service.validate_ai_key",
+            new_callable=AsyncMock,
+            return_value={
+                "valid": True,
+                "provider": "groq",
+                "provider_label": "Groq Cloud",
+                "model": "llama-3.3-70b-versatile",
+                "status": "ok",
+                "message": "Verified and active.",
+            },
+        ):
+            await admin.set_ai_key_command(upd, ctx)
         sent_msg = upd.effective_chat.send_message.call_args.args[0]
         self.assertIn("Groq Cloud", sent_msg)
         self.assertIn("llama-3.3-70b-versatile", sent_msg)
@@ -3683,6 +3695,105 @@ class TestDormInspectorBot(unittest.IsolatedAsyncioTestCase):
         status_msg = status_upd.effective_message.reply_text.call_args.args[0]
         self.assertIn("Active Model:", status_msg)
         self.assertIn("llama-3.3-70b-versatile", status_msg)
+
+    async def test_instant_ai_key_validation_rejects_invalid_and_accepts_valid(self):
+        """Invalid API key (HTTP 401) is rejected immediately without overwriting dorm AI key."""
+        await db.init_db()
+        from handlers import admin
+        from services import ai_service
+
+        dorm_id = -1008899001
+        admin_id = 889900112
+        await db.create_or_update_dorm(dorm_id=dorm_id, admin_id=admin_id, dorm_name="Validation Dorm", status="active")
+        await db.add_dorm_member(dorm_id, admin_id, "AdminVal", chat_id=admin_id, is_admin=1)
+        await db.set_dorm_ai_key(dorm_id, "AIzaSyExistingGoodKey99")
+
+        bad_resp = MagicMock()
+        bad_resp.status_code = 401
+        bad_resp.text = '{"error":{"message":"Invalid API Key"}}'
+        mock_client = MagicMock()
+        mock_client.__aenter__ = AsyncMock(return_value=mock_client)
+        mock_client.__aexit__ = AsyncMock(return_value=None)
+        mock_client.post = AsyncMock(return_value=bad_resp)
+
+        upd = MagicMock()
+        upd.effective_user.id = admin_id
+        upd.effective_chat.id = dorm_id
+        upd.effective_chat.type = "supergroup"
+        upd.effective_chat.send_message = AsyncMock()
+        upd.effective_message.delete = AsyncMock()
+        ctx = MagicMock()
+        ctx.args = ["gsk_invalid_bad_key_12345"]
+
+        with patch("services.ai_service.httpx.AsyncClient", return_value=mock_client):
+            await admin.set_ai_key_command(upd, ctx)
+
+        # Existing valid key must remain untouched when new key fails verification
+        self.assertEqual(await db.get_dorm_ai_key(dorm_id), "AIzaSyExistingGoodKey99")
+        err_msg = upd.effective_chat.send_message.call_args.args[0]
+        self.assertIn("Could Not Activate Groq Cloud API Key", err_msg)
+
+        # Live validation succeeds -> saves key and verified model
+        ok_resp = MagicMock()
+        ok_resp.status_code = 200
+        ok_resp.text = '{"choices":[{"message":{"content":"OK"}}]}'
+        mock_client.post = AsyncMock(return_value=ok_resp)
+        ctx.args = ["gsk_valid_new_key_67890", "llama-3.3-70b-versatile"]
+
+        with patch("services.ai_service.httpx.AsyncClient", return_value=mock_client):
+            await admin.set_ai_key_command(upd, ctx)
+
+        self.assertEqual(await db.get_dorm_ai_key(dorm_id), "gsk_valid_new_key_67890")
+        ok_msg = upd.effective_chat.send_message.call_args.args[0]
+        self.assertIn("Activated", ok_msg)
+        self.assertIn("llama-3.3-70b-versatile", ok_msg)
+
+    async def test_friday_last_chance_reminder(self):
+        """Send one-time Friday last-chance DM ~3h before deadline only when photo not submitted."""
+        await db.init_db()
+        import scheduler
+
+        dorm_id = -1009911223
+        c1, c2, a1, a2 = 9101, 9102, 9103, 9104
+        await db.create_or_update_dorm(
+            dorm_id=dorm_id,
+            admin_id=c1,
+            dorm_name="Friday Dorm",
+            start_date="2026-12-14",
+            status="active",
+        )
+        for uid, name in [(c1, "CleanOne"), (c2, "CleanTwo"), (a1, "AppOne"), (a2, "OtherOne")]:
+            await db.add_dorm_member(dorm_id, uid, name, chat_id=uid, is_admin=1 if uid == c1 else 0)
+        await db.set_dorm_pairs(dorm_id, [(c1, c2), (a1, a2)])
+
+        dorm = await db.get_dorm(dorm_id)
+        pairs = await db.get_dorm_pairs(dorm_id)
+        members = await db.get_dorm_members(dorm_id)
+        members_by_id = {m["user_id"]: m["name"] for m in members}
+        w_info = scheduler.get_dorm_week_info(dorm, pairs, members_by_id, date(2026, 12, 18))
+        await db.ensure_active_week(dorm, pairs, members, w_info)
+
+        ctx = MagicMock()
+        ctx.bot.send_message = AsyncMock()
+        ctx.bot.send_photo = AsyncMock()
+
+        friday = date(2026, 12, 18)
+        # 1. Too early (15:00 < 17:00) -> does not fire
+        early = datetime(2026, 12, 18, 15, 0, tzinfo=config.TIMEZONE)
+        self.assertFalse(await scheduler.send_dorm_friday_last_chance_reminder(ctx, dorm_id, friday, early))
+        ctx.bot.send_message.assert_not_called()
+
+        # 2. At 17:15 (< 20:00 deadline, >= 17:00 window) -> sends DM once to both cleaners
+        at_515 = datetime(2026, 12, 18, 17, 15, tzinfo=config.TIMEZONE)
+        self.assertTrue(await scheduler.send_dorm_friday_last_chance_reminder(ctx, dorm_id, friday, at_515))
+        dm_targets = sorted(c.kwargs["chat_id"] for c in ctx.bot.send_message.call_args_list)
+        self.assertEqual(dm_targets, [c1, c2])
+        self.assertIn("Last-Chance", ctx.bot.send_message.call_args_list[0].kwargs["text"])
+
+        # 3. Subsequent ticks on same Friday do not resend
+        at_1830 = datetime(2026, 12, 18, 18, 30, tzinfo=config.TIMEZONE)
+        self.assertFalse(await scheduler.send_dorm_friday_last_chance_reminder(ctx, dorm_id, friday, at_1830))
+        self.assertEqual(ctx.bot.send_message.await_count, 2)
 
 if __name__ == "__main__":
     unittest.main()

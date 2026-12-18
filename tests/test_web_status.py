@@ -809,5 +809,84 @@ class TestWebStatusDashboard(unittest.IsolatedAsyncioTestCase):
         finally:
             web.app.state.telegram_bot = orig_bot
 
+    async def test_admin_broadcast_test_and_full_delivery(self):
+        """Admin broadcast requires auth, supports admin test DM, and handles blocked users cleanly."""
+        import asyncio
+        from unittest.mock import AsyncMock, MagicMock
+        from telegram.error import Forbidden
+
+        # 1. /admin page includes Broadcast tab & controls; API requires auth
+        page = await self.client.get("/admin")
+        self.assertEqual(page.status_code, 200)
+        self.assertIn("One-Click Announcement Broadcast", page.text)
+
+        unauth_csrf = await self.client.post("/api/admin/broadcast", json={"message": "hi", "audience": "both"})
+        self.assertEqual(unauth_csrf.status_code, 403)
+        unauth = await self.client.post(
+            "/api/admin/broadcast",
+            headers={"Origin": "http://test"},
+            json={"message": "hi", "audience": "both"},
+        )
+        self.assertEqual(unauth.status_code, 401)
+
+        dorm_id = -1005566778
+        await db.create_or_update_dorm(
+            dorm_id=dorm_id,
+            admin_id=config.ADMIN_ID,
+            dorm_name="Broadcast Dorm",
+            status="active",
+        )
+        await db.add_dorm_member(dorm_id, config.ADMIN_ID, "Admin", chat_id=config.ADMIN_ID, is_admin=1)
+        await db.add_dorm_member(dorm_id, 556677, "BlockedUser", chat_id=556677)
+        await db.upsert_user(556688, "ActiveDM", chat_id=556688)
+
+        admin_headers = {"Origin": "http://test", **self._auth_headers(config.ADMIN_ID)}
+
+        async def fake_send_message(**kwargs):
+            if kwargs.get("chat_id") == 556677:
+                raise Forbidden("Forbidden: bot was blocked by the user")
+            return MagicMock()
+
+        fake_bot = MagicMock()
+        fake_bot.send_message = AsyncMock(side_effect=fake_send_message)
+        orig_bot = getattr(web.app.state, "telegram_bot", None)
+        web.app.state.telegram_bot = fake_bot
+        try:
+            # 2. Test-only DM goes only to admin with channel button attached
+            test_resp = await self.client.post(
+                "/api/admin/broadcast",
+                headers=admin_headers,
+                json={"message": "Channel update", "audience": "both", "include_channel_button": True, "test_only": True},
+            )
+            self.assertEqual(test_resp.status_code, 200)
+            self.assertEqual(fake_bot.send_message.await_count, 1)
+            sent_call = fake_bot.send_message.call_args.kwargs
+            self.assertEqual(sent_call["chat_id"], config.ADMIN_ID)
+            self.assertEqual(sent_call["reply_markup"].inline_keyboard[0][0].url, "https://t.me/tinat_et")
+
+            # 3. Full broadcast delivers to group + DMs and counts blocked user cleanly
+            fake_bot.send_message.reset_mock()
+            bcast_resp = await self.client.post(
+                "/api/admin/broadcast",
+                headers=admin_headers,
+                json={"message": "Join our channel!", "audience": "both", "include_channel_button": True, "test_only": False},
+            )
+            self.assertEqual(bcast_resp.status_code, 200)
+            self.assertTrue(bcast_resp.json()["started"])
+
+            # Wait briefly for background broadcast task to finish
+            for _ in range(40):
+                st = await self.client.get("/api/admin/broadcast/status", headers=admin_headers)
+                if not st.json().get("running"):
+                    break
+                await asyncio.sleep(0.05)
+
+            st_data = (await self.client.get("/api/admin/broadcast/status", headers=admin_headers)).json()
+            self.assertEqual(st_data["status"], "completed")
+            self.assertEqual(st_data["blocked"], 1)
+            self.assertGreaterEqual(st_data["sent"], 2)
+        finally:
+            web.app.state.telegram_bot = orig_bot
+
 if __name__ == "__main__":
     unittest.main()

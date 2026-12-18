@@ -147,6 +147,103 @@ async def get_dorm_ai_model_info(dorm_id: int) -> Dict[str, Any]:
         "providers": providers,
     }
 
+
+async def validate_ai_key(
+    api_key: str,
+    preferred_model: Optional[str] = None
+) -> Dict[str, Any]:
+    """
+    Validate an API key against its detected AI provider with a tiny live request.
+    Returns {valid, provider, provider_label, model, status, message}.
+    """
+    clean_key = (api_key or "").strip().strip('"').strip("'").replace(" ", "").replace("\r", "").replace("\n", "")
+    provider = resolve_provider_from_key(clean_key)
+    provider_label = PROVIDER_LABELS.get(provider, provider.capitalize())
+    models = get_provider_models(provider, preferred_model=preferred_model)
+    fallback_model = (preferred_model or "").strip() or (models[0] if models else provider)
+
+    try:
+        async with httpx.AsyncClient(timeout=8.0) as client:
+            if provider == "gemini":
+                headers = {"Content-Type": "application/json", "x-goog-api-key": clean_key}
+                payload = {
+                    "contents": [{"parts": [{"text": "Reply with OK."}]}],
+                    "generationConfig": {"maxOutputTokens": 16, "temperature": 0.0},
+                }
+                for model in models[:2]:
+                    url = f"https://generativelanguage.googleapis.com/v1beta/models/{model}:generateContent?key={clean_key}"
+                    resp = await client.post(url, headers=headers, json=payload)
+                    if resp.status_code == 200:
+                        return {"valid": True, "provider": provider, "provider_label": provider_label, "model": model, "status": "ok", "message": "Verified and active."}
+                    err_low = resp.text.lower()
+                    if resp.status_code in (401, 403) or (resp.status_code == 400 and ("api_key_invalid" in err_low or "api key not valid" in err_low)):
+                        return {"valid": False, "provider": provider, "provider_label": provider_label, "model": model, "status": "auth_error", "message": "Invalid or unauthorized API key."}
+                    if resp.status_code == 429:
+                        return {"valid": True, "provider": provider, "provider_label": provider_label, "model": model, "status": "rate_limited", "message": "Key recognized (currently rate-limited, automatic retry/failover active)."}
+                    if resp.status_code in (400, 404, 503):
+                        continue
+                    return {"valid": False, "provider": provider, "provider_label": provider_label, "model": model, "status": "error", "message": f"Provider returned HTTP {resp.status_code}."}
+
+            elif provider == "anthropic":
+                url = "https://api.anthropic.com/v1/messages"
+                headers = {
+                    "x-api-key": clean_key,
+                    "anthropic-version": "2023-06-01",
+                    "content-type": "application/json",
+                }
+                for model in models[:2]:
+                    payload = {"model": model, "max_tokens": 16, "messages": [{"role": "user", "content": "Reply with OK."}]}
+                    resp = await client.post(url, headers=headers, json=payload)
+                    if resp.status_code == 200:
+                        return {"valid": True, "provider": provider, "provider_label": provider_label, "model": model, "status": "ok", "message": "Verified and active."}
+                    if resp.status_code in (401, 403):
+                        return {"valid": False, "provider": provider, "provider_label": provider_label, "model": model, "status": "auth_error", "message": "Invalid or unauthorized API key."}
+                    if resp.status_code == 429:
+                        return {"valid": True, "provider": provider, "provider_label": provider_label, "model": model, "status": "rate_limited", "message": "Key recognized (currently rate-limited, automatic retry active)."}
+                    if resp.status_code in (400, 404, 503):
+                        continue
+                    return {"valid": False, "provider": provider, "provider_label": provider_label, "model": model, "status": "error", "message": f"Provider returned HTTP {resp.status_code}."}
+
+            else:
+                if provider == "groq":
+                    url = "https://api.groq.com/openai/v1/chat/completions"
+                elif provider == "openrouter":
+                    url = "https://openrouter.ai/api/v1/chat/completions"
+                else:
+                    url = "https://api.openai.com/v1/chat/completions"
+                headers = {"Authorization": f"Bearer {clean_key}", "Content-Type": "application/json"}
+                for model in models[:2]:
+                    payload = {"model": model, "max_tokens": 16, "messages": [{"role": "user", "content": "Reply with OK."}]}
+                    resp = await client.post(url, headers=headers, json=payload)
+                    if resp.status_code == 200:
+                        return {"valid": True, "provider": provider, "provider_label": provider_label, "model": model, "status": "ok", "message": "Verified and active."}
+                    if resp.status_code in (401, 403):
+                        return {"valid": False, "provider": provider, "provider_label": provider_label, "model": model, "status": "auth_error", "message": "Invalid or unauthorized API key."}
+                    if resp.status_code == 429:
+                        return {"valid": True, "provider": provider, "provider_label": provider_label, "model": model, "status": "rate_limited", "message": "Key recognized (currently rate-limited, automatic retry/failover active)."}
+                    if resp.status_code in (400, 404, 503):
+                        continue
+                    return {"valid": False, "provider": provider, "provider_label": provider_label, "model": model, "status": "error", "message": f"Provider returned HTTP {resp.status_code}."}
+    except Exception as e:
+        logger.warning("Live AI key validation skipped due to network error (%s): %s", provider, e)
+        return {
+            "valid": True,
+            "provider": provider,
+            "provider_label": provider_label,
+            "model": fallback_model,
+            "status": "unverified",
+            "message": "Saved (live verification timed out; will test on next chat).",
+        }
+
+    return {
+        "valid": True,
+        "provider": provider,
+        "provider_label": provider_label,
+        "model": fallback_model,
+        "status": "unverified",
+        "message": "Saved (model availability check inconclusive).",
+    }
+
 def get_available_ai_providers(dorm_key: Optional[str] = None, allow_env_fallback: bool = True) -> List[Tuple[str, str]]:
     """
     Returns an ordered list of (provider, api_key) pairs to try in sequence.

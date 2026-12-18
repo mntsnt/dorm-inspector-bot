@@ -561,6 +561,79 @@ async def send_dorm_cleaner_reminder(
 
     logger.info("Six-hour cleaner reminder sent for dorm %s, week %s", dorm_id, week_info.week_start)
     return True
+
+
+async def send_dorm_friday_last_chance_reminder(
+    context: ContextTypes.DEFAULT_TYPE,
+    dorm_id: int,
+    now_date: Optional[date] = None,
+    now_time: Optional[datetime] = None,
+) -> bool:
+    """Send a targeted one-time DM ~3 hours before Friday deadline if no photo was submitted."""
+    if now_date is None:
+        now_date = config.get_current_date()
+    if now_time is None:
+        now_time = config.get_current_time()
+
+    dorm = await db.get_dorm(dorm_id)
+    if not dorm or not dorm.get("is_active", 1) or dorm.get("status") != "active":
+        return False
+
+    pairs = await db.get_dorm_pairs(dorm_id)
+    members = await db.get_dorm_members(dorm_id)
+    if not pairs or not members:
+        return False
+
+    members_by_id = {m["user_id"]: m["name"] for m in members}
+    week_info = get_dorm_week_info(dorm, pairs, members_by_id, now_date)
+    if not week_info or week_info.week_number < 1:
+        return False
+    if now_date != week_info.friday_date:
+        return False
+
+    deadline = _localize_dt(week_info.friday_date, config.CHECK_TIME)
+    last_chance_at = deadline - timedelta(hours=3)
+    if not (last_chance_at <= now_time < deadline):
+        return False
+
+    week_record = await db.get_week(week_info.week_start, dorm_id=dorm_id)
+    if not week_record or week_record.get("final_status") != "pending":
+        return False
+    if week_record.get("photo_status") in ("submitted", "approved"):
+        return False
+
+    claim_key = f"friday_last_chance_{dorm_id}_{week_info.week_start}"
+    if await db.get_setting(claim_key) == "1":
+        return False
+    await db.set_setting(claim_key, "1")
+
+    topic_id = dorm.get("topic_id")
+    fine_amount = dorm.get("fine_amount", config.FINE_TOTAL)
+    deadline_label = deadline.strftime("%I:%M %p").lstrip("0")
+    cleaner_btn = InlineKeyboardMarkup([
+        [InlineKeyboardButton("✅ We cleaned", callback_data=f"cleaned_{dorm_id}_{week_info.week_start}", style="success")]
+    ])
+    reminder_text = (
+        f"⏳ **Last-Chance Cleaning Reminder**\n\n"
+        f"About 3 hours left before today's **{deadline_label}** deadline for **{dorm['dorm_name']}**!\n"
+        f"No cleaning photo has been submitted yet—send your photo in DM before the deadline to avoid the **{fine_amount} ETB** fine."
+    )
+
+    _, _, _, effective_cleaners = get_effective_cleaners(week_info, week_record, members_by_id)
+    sent_any = False
+    for c_id, c_name in effective_cleaners:
+        if not c_id:
+            continue
+        ok = await send_dm_with_fallback(
+            context, c_id, c_name, reminder_text,
+            reply_markup=cleaner_btn, dorm_id=dorm_id, topic_id=topic_id,
+            allow_group_fallback=False,
+        )
+        if ok:
+            sent_any = True
+
+    logger.info("Friday last-chance reminder processed for dorm %s, week %s (sent_any=%s)", dorm_id, week_info.week_start, sent_any)
+    return True
 # ---------------------------------------------------------------------------
 # Friday Deadline Helpers & Job (20:00 Africa/Addis_Ababa)
 # ---------------------------------------------------------------------------
@@ -799,8 +872,10 @@ async def monitor_and_fallback_job(context: ContextTypes.DEFAULT_TYPE) -> None:
             if not week_record or week_record.get("final_status") == "completed" or week_record.get("photo_status") == "approved":
                 continue
 
-            # 2. Send reminders every six hours during daytime until a photo is submitted.
+            # 2. Send reminders every six hours during daytime until a photo is submitted,
+            # plus a targeted one-time last-chance reminder ~3 hours before Friday deadline.
             if week_record and week_record.get("final_status") == "pending":
+                await send_dorm_friday_last_chance_reminder(context, dorm_id, today, now)
                 await send_dorm_cleaner_reminder(context, dorm_id, today, now)
                 week_record = await db.get_week(week_info.week_start, dorm_id=dorm_id)
 

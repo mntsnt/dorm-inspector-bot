@@ -531,6 +531,198 @@ async def admin_announce_dorm_week(request: Request, dorm_id: int) -> Dict[str, 
         raise HTTPException(status_code=409, detail=detail)
     return {"ok": True, "dorm_id": dorm_id, "detail": detail}
 
+_broadcast_state: Dict[str, Any] = {
+    "running": False,
+    "status": "idle",
+    "audience": "both",
+    "total": 0,
+    "sent": 0,
+    "blocked": 0,
+    "failed": 0,
+    "started_at": None,
+    "finished_at": None,
+    "error": None,
+    "preview": "",
+}
+_broadcast_task: Optional[asyncio.Task] = None
+
+
+class AdminBroadcastRequest(BaseModel):
+    message: str = Field(..., min_length=1, max_length=3800)
+    audience: str = Field(default="both")
+    include_channel_button: bool = Field(default=True)
+    test_only: bool = Field(default=False)
+
+
+def _build_broadcast_markup(include_channel_button: bool):
+    if not include_channel_button:
+        return None
+    channel_url = (getattr(config, "ANNOUNCEMENT_CHANNEL_URL", "") or "https://t.me/tinat_et").strip()
+    if not channel_url:
+        return None
+    from telegram import InlineKeyboardButton, InlineKeyboardMarkup
+    return InlineKeyboardMarkup([[InlineKeyboardButton("📢 Join Announcement Channel", url=channel_url)]])
+
+
+async def _send_broadcast_item(
+    telegram_bot: Any,
+    chat_id: int,
+    text: str,
+    reply_markup: Any = None,
+    topic_id: Optional[int] = None,
+    is_group: bool = False,
+) -> str:
+    """Send a single broadcast message with RetryAfter + thread fallback. Returns 'sent'|'blocked'|'failed'."""
+    from telegram.error import BadRequest, Forbidden, RetryAfter, TelegramError
+
+    kwargs: Dict[str, Any] = {"chat_id": chat_id, "text": text}
+    if reply_markup is not None:
+        kwargs["reply_markup"] = reply_markup
+    if is_group and topic_id:
+        kwargs["message_thread_id"] = topic_id
+
+    for attempt in range(2):
+        try:
+            await telegram_bot.send_message(**kwargs)
+            return "sent"
+        except RetryAfter as ra:
+            if attempt == 0:
+                await asyncio.sleep(min(float(getattr(ra, "retry_after", 2)) + 0.5, 15.0))
+                continue
+            return "failed"
+        except Forbidden:
+            return "blocked"
+        except BadRequest as be:
+            err_l = str(be).lower()
+            if is_group and "message_thread_id" in kwargs and ("thread" in err_l or "topic" in err_l):
+                kwargs.pop("message_thread_id", None)
+                continue
+            if "blocked" in err_l or "chat not found" in err_l or "deactivated" in err_l or "kicked" in err_l:
+                return "blocked"
+            return "failed"
+        except TelegramError:
+            return "failed"
+        except Exception:
+            return "failed"
+    return "failed"
+
+
+async def _run_admin_broadcast(
+    telegram_bot: Any,
+    targets: List[Tuple[int, Optional[int], bool]],
+    text: str,
+    reply_markup: Any,
+) -> None:
+    try:
+        for idx, (chat_id, topic_id, is_group) in enumerate(targets):
+            outcome = await _send_broadcast_item(
+                telegram_bot=telegram_bot,
+                chat_id=chat_id,
+                text=text,
+                reply_markup=reply_markup,
+                topic_id=topic_id,
+                is_group=is_group,
+            )
+            if outcome == "sent":
+                _broadcast_state["sent"] += 1
+            elif outcome == "blocked":
+                _broadcast_state["blocked"] += 1
+            else:
+                _broadcast_state["failed"] += 1
+            if idx < len(targets) - 1:
+                await asyncio.sleep(0.05)
+        _broadcast_state["status"] = "completed"
+    except Exception as exc:
+        logger.error("Admin broadcast background error: %s", exc)
+        _broadcast_state["status"] = "failed"
+        _broadcast_state["error"] = str(exc)
+    finally:
+        _broadcast_state["running"] = False
+        _broadcast_state["finished_at"] = datetime.now(timezone.utc).isoformat()
+
+
+@app.get("/api/admin/broadcast/status", response_class=JSONResponse)
+async def admin_broadcast_status(request: Request) -> Dict[str, Any]:
+    """Return current or latest platform-admin broadcast delivery status."""
+    _require_platform_admin(request)
+    return {"ok": True, **_broadcast_state}
+
+
+@app.post("/api/admin/broadcast", response_class=JSONResponse)
+async def admin_start_broadcast(request: Request, payload: AdminBroadcastRequest) -> Dict[str, Any]:
+    """Send a test DM or launch an async throttled broadcast to DM users and/or dorm groups."""
+    global _broadcast_task
+    _check_same_origin(request)
+    auth_ctx = _require_platform_admin(request)
+
+    telegram_bot = getattr(app.state, "telegram_bot", None)
+    if not telegram_bot:
+        raise HTTPException(status_code=503, detail="Bot connection is not active on this server.")
+
+    text = payload.message.strip()
+    if not text:
+        raise HTTPException(status_code=400, detail="Broadcast message cannot be empty.")
+
+    audience = (payload.audience or "both").strip().lower()
+    if audience not in ("dms", "groups", "both"):
+        raise HTTPException(status_code=400, detail="Audience must be 'dms', 'groups', or 'both'.")
+
+    markup = _build_broadcast_markup(payload.include_channel_button)
+
+    if payload.test_only:
+        test_target = int(auth_ctx.get("user_id") or 0) or int(getattr(config, "ADMIN_ID", 0) or 0)
+        if test_target <= 0:
+            raise HTTPException(status_code=400, detail="No admin Telegram ID is configured for test preview.")
+        outcome = await _send_broadcast_item(
+            telegram_bot=telegram_bot,
+            chat_id=test_target,
+            text=text,
+            reply_markup=markup,
+            is_group=False,
+        )
+        if outcome != "sent":
+            raise HTTPException(status_code=502, detail=f"Test DM delivery failed ({outcome}). Start a DM with the bot first.")
+        return {"ok": True, "test_only": True, "sent": 1, "target_id": test_target}
+
+    if _broadcast_state.get("running"):
+        raise HTTPException(status_code=409, detail="A broadcast is already running. Wait for it to finish.")
+
+    targets: List[Tuple[int, Optional[int], bool]] = []
+    seen_chat_ids: Set[int] = set()
+
+    if audience in ("groups", "both"):
+        for dorm in await db.get_all_active_dorms():
+            gid = int(dorm["dorm_id"])
+            if gid not in seen_chat_ids:
+                seen_chat_ids.add(gid)
+                targets.append((gid, dorm.get("topic_id"), True))
+
+    if audience in ("dms", "both"):
+        for dm_cid in await db.get_broadcast_dm_chat_ids():
+            if dm_cid not in seen_chat_ids:
+                seen_chat_ids.add(dm_cid)
+                targets.append((dm_cid, None, False))
+
+    if not targets:
+        raise HTTPException(status_code=404, detail="No eligible recipients found for the selected audience.")
+
+    _broadcast_state.update({
+        "running": True,
+        "status": "running",
+        "audience": audience,
+        "total": len(targets),
+        "sent": 0,
+        "blocked": 0,
+        "failed": 0,
+        "started_at": datetime.now(timezone.utc).isoformat(),
+        "finished_at": None,
+        "error": None,
+        "preview": text[:120],
+    })
+    _broadcast_task = asyncio.create_task(_run_admin_broadcast(telegram_bot, targets, text, markup))
+    return {"ok": True, "started": True, **_broadcast_state}
+
+
 @app.delete("/api/admin/dorms/{dorm_id}", response_class=JSONResponse)
 async def admin_delete_dorm(request: Request, dorm_id: int) -> Dict[str, Any]:
     """Permanently remove a dorm and its dorm-scoped records."""
@@ -3020,6 +3212,59 @@ ADMIN_HTML = """<!DOCTYPE html>
       color: #71717a;
       font-size: 13px;
     }
+    .broadcast-box {
+      padding: 18px 16px;
+      display: flex;
+      flex-direction: column;
+      gap: 14px;
+    }
+    .broadcast-grid {
+      display: grid;
+      grid-template-columns: 1fr auto;
+      gap: 12px;
+      align-items: center;
+    }
+    .broadcast-textarea {
+      width: 100%;
+      min-height: 120px;
+      resize: vertical;
+      background: #0d0d10;
+      border: 1px solid #27272a;
+      border-radius: 10px;
+      padding: 12px;
+      color: #f4f4f5;
+      font-family: inherit;
+      font-size: 13.5px;
+      line-height: 1.5;
+    }
+    .broadcast-textarea:focus, .broadcast-select:focus {
+      outline: none;
+      border-color: #52525b;
+    }
+    .broadcast-select {
+      background: #0d0d10;
+      border: 1px solid #27272a;
+      border-radius: 8px;
+      padding: 8px 12px;
+      color: #f4f4f5;
+      font-size: 13px;
+    }
+    .broadcast-check {
+      display: inline-flex;
+      align-items: center;
+      gap: 8px;
+      font-size: 13px;
+      color: #d4d4d8;
+      cursor: pointer;
+    }
+    .broadcast-status {
+      font-size: 12.5px;
+      color: #a1a1aa;
+      padding: 10px 12px;
+      border-radius: 8px;
+      background: #0d0d10;
+      border: 1px solid #27272a;
+    }
   </style>
 </head>
 <body>
@@ -3092,6 +3337,7 @@ ADMIN_HTML = """<!DOCTYPE html>
           <button class="view-tab active" data-view="dorms" onclick="switchAdminView('dorms')">Dorms (<span id="dorms-tab-count">0</span>)</button>
           <button class="view-tab" data-view="members" onclick="switchAdminView('members')">Members (<span id="members-tab-count">0</span>)</button>
           <button class="view-tab" data-view="dm" onclick="switchAdminView('dm')">DM-Only (<span id="dm-tab-count">0</span>)</button>
+          <button class="view-tab" data-view="broadcast" onclick="switchAdminView('broadcast')">Broadcast</button>
         </div>
         <div class="search-wrap">
           <input id="admin-search" type="search" placeholder="Search dorms, codes, users, @username, or ID..." oninput="renderMinimalWorkspace()">
@@ -3147,6 +3393,38 @@ ADMIN_HTML = """<!DOCTYPE html>
             </thead>
             <tbody id="admin-standalone-body"></tbody>
           </table>
+        </div>
+      </section>
+
+      <section id="panel-broadcast" class="section hidden">
+        <div class="section-head">
+          <div>
+            <div class="section-title">One-Click Announcement Broadcast</div>
+            <div class="section-sub">Send updates or channel invites to connected DM users and active dorm groups (rate-limited safely).</div>
+          </div>
+          <button type="button" class="btn btn-xs" onclick="fillBroadcastTemplate()">Insert Channel Invite</button>
+        </div>
+        <div class="broadcast-box">
+          <div class="broadcast-grid">
+            <label class="broadcast-check">
+              <input id="broadcast-include-channel" type="checkbox" checked>
+              Attach "📢 Join Announcement Channel" button (t.me/tinat_et)
+            </label>
+            <select id="broadcast-audience" class="broadcast-select">
+              <option value="both">DM Users &amp; Active Dorm Groups</option>
+              <option value="dms">Connected DM Users Only</option>
+              <option value="groups">Active Dorm Groups Only</option>
+            </select>
+          </div>
+          <textarea id="broadcast-message" class="broadcast-textarea" maxlength="3800" placeholder="Write a platform-wide announcement (e.g. new features, maintenance notice, or invitation to https://t.me/tinat_et)..."></textarea>
+          <div class="row-actions" style="justify-content: space-between; align-items: center;">
+            <div class="muted">Always test on your own DM before sending to everyone.</div>
+            <div class="row-actions">
+              <button type="button" class="btn" onclick="submitAdminBroadcast(true)">Send Test to Me</button>
+              <button type="button" id="broadcast-send-btn" class="btn" style="background:#f4f4f5;color:#09090b;border-color:#f4f4f5;" onclick="submitAdminBroadcast(false)">Send Broadcast</button>
+            </div>
+          </div>
+          <div id="broadcast-status-box" class="broadcast-status">Status: Idle</div>
         </div>
       </section>
 
@@ -3491,9 +3769,13 @@ ADMIN_HTML = """<!DOCTYPE html>
       document.getElementById('panel-dorms').classList.toggle('hidden', view !== 'dorms');
       document.getElementById('panel-members').classList.toggle('hidden', view !== 'members');
       document.getElementById('panel-dm').classList.toggle('hidden', view !== 'dm');
+      document.getElementById('panel-broadcast').classList.toggle('hidden', view !== 'broadcast');
 
       document.getElementById('dorm-filter-tabs').classList.toggle('hidden', view !== 'dorms');
       document.getElementById('member-filter-tabs').classList.toggle('hidden', view !== 'members');
+      if (view === 'broadcast') {
+        pollBroadcastStatus();
+      }
 
       const chip = document.getElementById('scoped-dorm-chip');
       if (chip) {
@@ -3802,6 +4084,106 @@ ADMIN_HTML = """<!DOCTYPE html>
         await refreshAdminConsole();
       } catch (err) {
         showAdminToast(err.message || 'Admin action failed.', true);
+      }
+    }
+
+    let broadcastPollTimer = null;
+
+    function fillBroadcastTemplate() {
+      const box = document.getElementById('broadcast-message');
+      if (!box) return;
+      box.value = [
+        'Hello everyone! Follow our official Dorm Inspector Announcement Channel for bot updates, new features, and tips:',
+        '',
+        'https://t.me/tinat_et',
+        '',
+        'Tap the button below to join!'
+      ].join('\\n');
+    }
+
+    function renderBroadcastStatus(state) {
+      const el = document.getElementById('broadcast-status-box');
+      const btn = document.getElementById('broadcast-send-btn');
+      if (!el) return;
+      const status = (state && state.status) || 'idle';
+      if (btn) btn.disabled = Boolean(state && state.running);
+      if (status === 'idle') {
+        el.innerText = 'Status: Idle';
+        return;
+      }
+      const total = state.total ?? 0;
+      const sent = state.sent ?? 0;
+      const blocked = state.blocked ?? 0;
+      const failed = state.failed ?? 0;
+      const errNote = state.error ? ` · Error: ${state.error}` : '';
+      el.innerText = `Status: ${status.toUpperCase()} (${state.audience || 'both'}) — Sent ${sent}/${total} · Blocked/Skipped ${blocked} · Failed ${failed}${errNote}`;
+    }
+
+    async function pollBroadcastStatus() {
+      try {
+        const res = await fetch('/api/admin/broadcast/status', {
+          credentials: 'same-origin',
+          cache: 'no-store'
+        });
+        if (!res.ok) return;
+        const data = await res.json();
+        renderBroadcastStatus(data);
+        if (data.running) {
+          if (!broadcastPollTimer) {
+            broadcastPollTimer = setTimeout(() => {
+              broadcastPollTimer = null;
+              pollBroadcastStatus();
+            }, 1200);
+          }
+        } else if (broadcastPollTimer) {
+          clearTimeout(broadcastPollTimer);
+          broadcastPollTimer = null;
+        }
+      } catch (e) {
+        // Ignore transient poll errors
+      }
+    }
+
+    async function submitAdminBroadcast(testOnly) {
+      const msgEl = document.getElementById('broadcast-message');
+      const audEl = document.getElementById('broadcast-audience');
+      const chanEl = document.getElementById('broadcast-include-channel');
+      const message = (msgEl ? msgEl.value : '').trim();
+      const audience = audEl ? audEl.value : 'both';
+      const includeChannel = chanEl ? Boolean(chanEl.checked) : true;
+
+      if (!message) {
+        showAdminToast('Write a broadcast message first.', true);
+        return;
+      }
+      if (!testOnly) {
+        const audLabel = audience === 'dms' ? 'all connected DM users' : (audience === 'groups' ? 'all active dorm groups' : 'all connected DM users and active dorm groups');
+        if (!confirm(`Send this broadcast to ${audLabel}?`)) return;
+      }
+
+      try {
+        const res = await fetch('/api/admin/broadcast', {
+          method: 'POST',
+          credentials: 'same-origin',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({
+            message,
+            audience,
+            include_channel_button: includeChannel,
+            test_only: Boolean(testOnly)
+          })
+        });
+        const payload = await res.json();
+        if (!res.ok) throw new Error(payload.detail || 'Broadcast request failed.');
+        if (testOnly) {
+          showAdminToast(`Test DM sent to admin (${payload.target_id}).`);
+        } else {
+          showAdminToast(`Broadcast started to ${payload.total} target(s).`);
+          renderBroadcastStatus(payload);
+          pollBroadcastStatus();
+        }
+      } catch (err) {
+        showAdminToast(err.message || 'Broadcast failed.', true);
       }
     }
 

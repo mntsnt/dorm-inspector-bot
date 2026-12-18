@@ -331,22 +331,42 @@ async def set_ai_key_command(update: Update, context: ContextTypes.DEFAULT_TYPE)
         await chat.send_message("⚠️ That doesn't look like a valid API key. Please check and try again.")
         return
 
-    from services.ai_service import PROVIDER_LABELS, get_provider_models, resolve_provider_from_key
+    from services.ai_service import PROVIDER_LABELS, get_provider_models, resolve_provider_from_key, validate_ai_key
     provider_key = resolve_provider_from_key(api_key_input)
     provider_name = PROVIDER_LABELS.get(provider_key, "AI")
-    await db.set_dorm_ai_key(target_dorm_id, api_key_input)
-    await db.set_setting(f"ai_preferred_model_{target_dorm_id}", preferred_model_input)
-    await db.set_setting(f"ai_active_model_{target_dorm_id}", "")
 
-    models = get_provider_models(provider_key, preferred_model=preferred_model_input or None)
-    active_model_label = models[0] if models else provider_key
+    validation = await validate_ai_key(api_key_input, preferred_model=preferred_model_input or None)
+    if not validation.get("valid"):
+        await chat.send_message(
+            f"❌ **Could Not Activate {provider_name} API Key**\n\n"
+            f"{validation.get('message') or 'The key was rejected by the AI provider.'}\n\n"
+            "Please double-check your API key and run `/set_ai_key <your_api_key>` again.",
+            parse_mode=ParseMode.MARKDOWN,
+        )
+        return
+
+    verified_model = validation.get("model") or ""
+    effective_preferred = preferred_model_input if (preferred_model_input and verified_model == preferred_model_input) else ""
+    await db.set_dorm_ai_key(target_dorm_id, api_key_input)
+    await db.set_setting(f"ai_preferred_model_{target_dorm_id}", effective_preferred)
+    await db.set_setting(
+        f"ai_active_model_{target_dorm_id}",
+        f"{provider_key}:{verified_model}" if verified_model else "",
+    )
+
+    models = get_provider_models(provider_key, preferred_model=effective_preferred or None)
+    active_model_label = verified_model or (models[0] if models else provider_key)
+    verify_note = validation.get("message") or "Verified and active."
+    if preferred_model_input and not effective_preferred and verified_model:
+        verify_note = f"Requested model `{preferred_model_input}` was unavailable; using `{verified_model}`."
 
     masked_key = f"{api_key_input[:4]}...{api_key_input[-4:]}"
     d_name = dorm.get("dorm_name") if dorm else "Your dorm"
     success_text = (
         f"✅ **{provider_name} API Key Activated for {d_name}!**\n\n"
         f"• **Key:** `{masked_key}`\n"
-        f"• **Model:** `{active_model_label}`\n\n"
+        f"• **Model:** `{active_model_label}`\n"
+        f"• **Check:** {verify_note}\n\n"
         f"Roommates can now @mention the bot or reply to bot messages to chat with the AI! 🤖✨"
     )
     await chat.send_message(success_text, parse_mode=ParseMode.MARKDOWN)

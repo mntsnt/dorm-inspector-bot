@@ -639,7 +639,19 @@ class TestMultiDormPlatform(unittest.IsolatedAsyncioTestCase):
         key_upd.effective_message.reply_text = AsyncMock()
         key_ctx = MagicMock()
         key_ctx.args = ["gsk_testGroqKey12345"]
-        await admin.set_ai_key_command(key_upd, key_ctx)
+        with patch(
+            "services.ai_service.validate_ai_key",
+            new_callable=AsyncMock,
+            return_value={
+                "valid": True,
+                "provider": "groq",
+                "provider_label": "Groq Cloud",
+                "model": "qwen/qwen3.8-27b",
+                "status": "ok",
+                "message": "Verified and active.",
+            },
+        ):
+            await admin.set_ai_key_command(key_upd, key_ctx)
 
         self.assertEqual(await db.get_dorm_ai_key(canonical_gid), "gsk_testGroqKey12345")
         self.assertEqual(await db.get_dorm_ai_key(alias_gid), "gsk_testGroqKey12345")
