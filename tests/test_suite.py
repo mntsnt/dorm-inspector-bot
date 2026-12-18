@@ -3566,5 +3566,64 @@ class TestDormInspectorBot(unittest.IsolatedAsyncioTestCase):
         cb_update.callback_query.answer.assert_awaited_once()
         cb_update.callback_query.edit_message_text.assert_awaited_once()
 
+    async def test_occasional_ai_setup_nudge_to_admin(self):
+        """Dorms without AI nudge their admin in DM occasionally (14-24d cooldown, daytime, capped)."""
+        await db.init_db()
+        import scheduler
+
+        no_ai_dorm = -1007771111
+        with_ai_dorm = -1007772222
+        admin_no_ai = 900111222
+        admin_with_ai = 900333444
+
+        await db.create_or_update_dorm(dorm_id=no_ai_dorm, admin_id=admin_no_ai, dorm_name="Dorm No AI", status="active")
+        await db.add_dorm_member(no_ai_dorm, admin_no_ai, "Abebe", chat_id=admin_no_ai, is_admin=1)
+        await db.create_or_update_dorm(dorm_id=with_ai_dorm, admin_id=admin_with_ai, dorm_name="Dorm With AI", status="active")
+        await db.add_dorm_member(with_ai_dorm, admin_with_ai, "Kebede", chat_id=admin_with_ai, is_admin=1)
+        await db.set_dorm_ai_key(with_ai_dorm, "gsk_test_key_1234567890")
+
+        ctx = MagicMock()
+        ctx.bot.send_message = AsyncMock()
+        ctx.bot.send_photo = AsyncMock()
+
+        day1 = datetime(2026, 12, 18, 12, 0, tzinfo=config.TIMEZONE)
+        # 1. First pass only schedules an initial 2-5 day delay (no immediate spam)
+        sent = await scheduler.maybe_send_dorm_ai_setup_nudges(ctx, now=day1)
+        self.assertEqual(sent, 0)
+        ctx.bot.send_message.assert_not_called()
+
+        next_iso = await db.get_setting(f"ai_setup_nudge_next_{no_ai_dorm}")
+        self.assertIsNotNone(next_iso)
+        self.assertIsNone(await db.get_setting(f"ai_setup_nudge_next_{with_ai_dorm}"))
+
+        # 2. Nighttime check after next_dt does not send
+        due_dt = datetime.fromisoformat(next_iso)
+        night_after_due = (due_dt + timedelta(days=1)).replace(hour=2, minute=0)
+        sent = await scheduler.maybe_send_dorm_ai_setup_nudges(ctx, now=night_after_due)
+        self.assertEqual(sent, 0)
+        ctx.bot.send_message.assert_not_called()
+
+        # 3. Daytime after next_dt sends 1 private DM to no-AI dorm admin only
+        daytime_due = (due_dt + timedelta(days=1)).replace(hour=14, minute=30)
+        sent = await scheduler.maybe_send_dorm_ai_setup_nudges(ctx, now=daytime_due)
+        self.assertEqual(sent, 1)
+        ctx.bot.send_message.assert_awaited_once()
+        sent_kwargs = ctx.bot.send_message.call_args.kwargs
+        self.assertEqual(sent_kwargs["chat_id"], admin_no_ai)
+        self.assertIn("/set_ai_key", sent_kwargs["text"])
+
+        # 4. Next day is skipped because cooldown is 14-24 days
+        next_day = daytime_due + timedelta(days=1)
+        sent = await scheduler.maybe_send_dorm_ai_setup_nudges(ctx, now=next_day)
+        self.assertEqual(sent, 0)
+        self.assertEqual(ctx.bot.send_message.await_count, 1)
+
+        # 5. Once cap (AI_NUDGE_MAX_SENDS) is reached, no further nudges are sent
+        await db.set_setting(f"ai_setup_nudge_count_{no_ai_dorm}", str(scheduler.AI_NUDGE_MAX_SENDS))
+        far_future = daytime_due + timedelta(days=40)
+        sent = await scheduler.maybe_send_dorm_ai_setup_nudges(ctx, now=far_future)
+        self.assertEqual(sent, 0)
+        self.assertEqual(ctx.bot.send_message.await_count, 1)
+
 if __name__ == "__main__":
     unittest.main()

@@ -9,6 +9,7 @@ from dataclasses import dataclass
 from datetime import date, datetime, timedelta
 import logging
 from pathlib import Path
+import random
 from typing import Any, Dict, List, Optional
 
 from telegram import InlineKeyboardButton, InlineKeyboardMarkup
@@ -859,4 +860,135 @@ def setup_scheduler(application: Application) -> None:
         name="monitor_and_fallback"
     )
 
+    # 4. Occasional, non-spammy DM reminder to dorm admins who have not set AI yet.
+    job_queue.run_repeating(
+        callback=ai_setup_nudge_job,
+        interval=3600,
+        first=180,
+        name="ai_setup_nudge"
+    )
+
     logger.info("Multi-tenant scheduler initialized successfully.")
+
+
+# ---------------------------------------------------------------------------
+# Occasional AI Setup Reminder (Non-Spammy, Admin-DM Only)
+# ---------------------------------------------------------------------------
+AI_NUDGE_MAX_SENDS = 4
+AI_NUDGE_MAX_ATTEMPTS = 6
+AI_NUDGE_FIRST_DELAY_DAYS = (2, 5)
+AI_NUDGE_INTERVAL_DAYS = (14, 24)
+AI_NUDGE_HOUR_RANGE = (9, 19)  # 09:00 - 18:59 local time
+
+
+def _pick_daytime_nudge_dt(base_dt: datetime, days_ahead: int) -> datetime:
+    """Return a randomized daytime timestamp days_ahead from base_dt."""
+    target = base_dt + timedelta(days=days_ahead)
+    return target.replace(
+        hour=random.randint(10, 17),
+        minute=random.randint(0, 59),
+        second=0,
+        microsecond=0,
+    )
+
+
+async def maybe_send_dorm_ai_setup_nudges(
+    context: ContextTypes.DEFAULT_TYPE,
+    now: Optional[datetime] = None,
+) -> int:
+    """
+    Occasionally DM dorm admins whose active dorm still has no AI key configured.
+    Enforces a multi-day initial grace period, 14-24 day randomized cooldowns,
+    daytime-only hours, DM-only delivery, and a strict lifetime cap.
+    """
+    from services.ai_service import get_available_ai_providers
+
+    current_now = now or config.get_current_time()
+    dorms = await db.get_all_active_dorms()
+    default_gid = getattr(config, "DEFAULT_GROUP_ID", -1002378440774)
+    sent_count = 0
+
+    for dorm in dorms:
+        dorm_id = dorm["dorm_id"]
+        admin_id = dorm.get("admin_id")
+        if not isinstance(admin_id, int) or admin_id <= 0 or admin_id == 111111111:
+            continue
+
+        try:
+            dorm_key = await db.get_dorm_ai_key(dorm_id)
+            is_primary_dorm = dorm_id in (default_gid, getattr(config, "GROUP_ID", 0), 0)
+            if get_available_ai_providers(dorm_key=dorm_key, allow_env_fallback=is_primary_dorm):
+                continue
+
+            delivered_raw = await db.get_setting(f"ai_setup_nudge_count_{dorm_id}")
+            attempts_raw = await db.get_setting(f"ai_setup_nudge_attempts_{dorm_id}")
+            delivered = int(delivered_raw) if delivered_raw else 0
+            attempts = int(attempts_raw) if attempts_raw else 0
+            if delivered >= AI_NUDGE_MAX_SENDS or attempts >= AI_NUDGE_MAX_ATTEMPTS:
+                continue
+
+            next_key = f"ai_setup_nudge_next_{dorm_id}"
+            next_raw = await db.get_setting(next_key)
+            if not next_raw:
+                first_dt = _pick_daytime_nudge_dt(
+                    current_now, random.randint(*AI_NUDGE_FIRST_DELAY_DAYS)
+                )
+                await db.set_setting(next_key, first_dt.isoformat())
+                continue
+
+            try:
+                next_dt = datetime.fromisoformat(next_raw)
+            except ValueError:
+                next_dt = _pick_daytime_nudge_dt(
+                    current_now, random.randint(*AI_NUDGE_FIRST_DELAY_DAYS)
+                )
+                await db.set_setting(next_key, next_dt.isoformat())
+                continue
+
+            if next_dt.tzinfo is None and current_now.tzinfo is not None:
+                next_dt = next_dt.replace(tzinfo=current_now.tzinfo)
+
+            if current_now < next_dt:
+                continue
+            if not (AI_NUDGE_HOUR_RANGE[0] <= current_now.hour < AI_NUDGE_HOUR_RANGE[1]):
+                continue
+
+            admin_member = await db.get_dorm_member(dorm_id, admin_id)
+            admin_name = ((admin_member or {}).get("name") or "Admin").replace("*", "").replace("_", " ").replace("`", "")
+            dorm_name = (dorm.get("dorm_name") or "your dorm").replace("*", "").replace("_", " ").replace("`", "")
+
+            nudge_text = (
+                f"🤖 **Optional Tip for {dorm_name}**\n\n"
+                f"Hi {admin_name}! Your dorm does not have an AI key configured yet.\n"
+                "Adding one lets roommates ask **The Inspector AI** about schedules, fines, and Tsidat tokens in chat.\n\n"
+                "To enable it (takes ~1 minute, free tier available):\n"
+                "1. Create an API key at [Google AI Studio](https://aistudio.google.com/) or [Groq](https://console.groq.com/).\n"
+                "2. Send `/set_ai_key <your_api_key>` here in DM or in your dorm group."
+            )
+
+            delivered_now = await send_dm_with_fallback(
+                context=context,
+                user_id=admin_id,
+                member_name=admin_name,
+                text=nudge_text,
+                dorm_id=dorm_id,
+                allow_group_fallback=False,
+            )
+
+            following_dt = _pick_daytime_nudge_dt(
+                current_now, random.randint(*AI_NUDGE_INTERVAL_DAYS)
+            )
+            await db.set_setting(next_key, following_dt.isoformat())
+            await db.set_setting(f"ai_setup_nudge_attempts_{dorm_id}", str(attempts + 1))
+            if delivered_now:
+                await db.set_setting(f"ai_setup_nudge_count_{dorm_id}", str(delivered + 1))
+                sent_count += 1
+        except Exception as e:
+            logger.error("Error checking AI setup nudge for dorm %s: %s", dorm_id, e)
+
+    return sent_count
+
+
+async def ai_setup_nudge_job(context: ContextTypes.DEFAULT_TYPE) -> None:
+    """Periodic wrapper that runs occasional AI setup reminders."""
+    await maybe_send_dorm_ai_setup_nudges(context)
