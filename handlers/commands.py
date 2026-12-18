@@ -42,6 +42,12 @@ def _dashboard_button(dorm_code: Optional[str]) -> Optional[InlineKeyboardButton
         return None
     return InlineKeyboardButton("🌐 Open Dashboard", url=url, style="primary")
 
+def _announcement_channel_button() -> Optional[InlineKeyboardButton]:
+    url = (getattr(config, "ANNOUNCEMENT_CHANNEL_URL", "") or "https://t.me/tinat_et").strip()
+    if not url:
+        return None
+    return InlineKeyboardButton("📢 Join Announcement Channel", url=url, style="primary")
+
 async def check_member_permission(user_id: int, dorm_id: Optional[int] = None) -> bool:
     """Return True if user is a registered member of the target dorm (or any active dorm if dorm_id is None)."""
     default_gid = getattr(config, "DEFAULT_GROUP_ID", -1002378440774)
@@ -101,6 +107,7 @@ async def reject_non_member(update: Update) -> None:
                 parse_mode=ParseMode.MARKDOWN
             )
             return
+    channel_button = _announcement_channel_button()
     await msg.reply_text(
         "👋 **Hi! I am Dorm Inspector Bot.**\n\n"
         "I manage weekly cleaning schedules, photo inspections, and fines for university dorm rooms.\n\n"
@@ -108,6 +115,7 @@ async def reject_non_member(update: Update) -> None:
         "1. Add me to your dorm's Telegram group chat.\n"
         "2. Send `/setup` in that group.\n"
         "3. Your roommates can tap the join button to link up!",
+        reply_markup=InlineKeyboardMarkup([[channel_button]]) if channel_button else None,
         parse_mode=ParseMode.MARKDOWN
     )
 
@@ -283,6 +291,9 @@ def get_main_menu_inline_keyboard(
         rows.append([
             InlineKeyboardButton("ℹ️ Help", callback_data="menu_help"),
         ])
+    channel_button = _announcement_channel_button()
+    if channel_button:
+        rows.append([channel_button])
     if dashboard_button:
         rows.append([dashboard_button])
     return InlineKeyboardMarkup(rows)
@@ -451,6 +462,9 @@ async def get_status_content(user_id: Optional[int] = None, dorm_id: Optional[in
         InlineKeyboardButton("🏠 Menu", callback_data="menu_home"),
     ]
     rows = [nav_row]
+    channel_button = _announcement_channel_button()
+    if channel_button:
+        rows.append([channel_button])
     if dashboard_button:
         rows.append([dashboard_button])
     keyboard = InlineKeyboardMarkup(rows)
@@ -686,11 +700,15 @@ async def get_history_content(dorm_id: Optional[int] = None, user_id: Optional[i
 
 def get_help_content() -> Tuple[str, InlineKeyboardMarkup]:
     """Generate user guide text and navigation buttons."""
-    keyboard = InlineKeyboardMarkup([[
+    rows = [[
         InlineKeyboardButton("📜 History", callback_data="menu_history"),
         InlineKeyboardButton("📋 Status", callback_data="menu_status"),
         InlineKeyboardButton("🏠 Menu", callback_data="menu_home"),
-    ]])
+    ]]
+    channel_button = _announcement_channel_button()
+    if channel_button:
+        rows.append([channel_button])
+    keyboard = InlineKeyboardMarkup(rows)
 
     help_text = (
         "**Dorm Inspector Guide**\n\n"
@@ -698,7 +716,7 @@ def get_help_content() -> Tuple[str, InlineKeyboardMarkup]:
         "• **Review**: Approver rates 1-5 stars; cleaners earn Tsidat tokens.\n"
         "• **Fri 8 PM**: Check time. Cleaners confirm; uncleaned rooms get fined.\n\n"
         "**Commands:**\n"
-        "/status • /schedule • /fines • /tsidat • /approve • /spin <reason> • /swap <name> • /inspector • /ai_status"
+        "/status • /schedule • /fines • /tsidat • /approve • /spin <reason> • /swap <name> • /inspector • `/ai_status`"
     )
     return help_text, keyboard
 
@@ -1090,7 +1108,10 @@ async def start_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -> N
 async def help_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     """Send help instructions with navigation buttons."""
     user = update.effective_user
-    if not user or not await check_member_permission(user.id):
+    chat = update.effective_chat
+    if not user or not chat:
+        return
+    if chat.type == "private" and not await check_member_permission(user.id):
         await reject_non_member(update)
         return
 
@@ -1341,6 +1362,22 @@ async def menu_callback_handler(update: Update, context: ContextTypes.DEFAULT_TY
         await query.answer("Sorry, this bot is only for dorm members.", show_alert=True)
         return
 
+    action = query.data
+    if action == "menu_help":
+        text, keyboard = get_help_content()
+        try:
+            await query.answer()
+        except Exception:
+            pass
+        try:
+            await query.edit_message_text(text, reply_markup=keyboard, parse_mode=ParseMode.MARKDOWN)
+        except BadRequest as be:
+            if "Message is not modified" not in str(be):
+                logger.warning("BadRequest editing help menu message: %s", be)
+        except Exception as e:
+            logger.warning("Could not edit message for action menu_help: %s", e)
+        return
+
     dorm = await _resolve_user_dorm(user.id)
     if not dorm:
         await query.answer(
@@ -1350,7 +1387,6 @@ async def menu_callback_handler(update: Update, context: ContextTypes.DEFAULT_TY
         return
     dorm_id = dorm["dorm_id"]
 
-    action = query.data
     member = await db.get_dorm_member(dorm_id, user.id)
     member_name = member["name"] if member else user.first_name
     is_cleaner, _, cleaners_str = await get_user_week_role(user.id, dorm_id=dorm_id)
@@ -1385,8 +1421,6 @@ async def menu_callback_handler(update: Update, context: ContextTypes.DEFAULT_TY
         text, keyboard = await get_fines_content(dorm_id=dorm_id, user_id=user.id)
     elif action == "menu_history":
         text, keyboard = await get_history_content(dorm_id=dorm_id, user_id=user.id)
-    elif action == "menu_help":
-        text, keyboard = get_help_content()
     elif action == "menu_tsidat":
         text, keyboard = await get_tsidat_content(dorm_id=dorm_id, user_id=user.id)
     elif action == "menu_spin":

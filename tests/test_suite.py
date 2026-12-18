@@ -3515,5 +3515,56 @@ class TestDormInspectorBot(unittest.IsolatedAsyncioTestCase):
             self.assertIn(swap_target_id, dm_chats)
             self.assertNotIn(w_info.cleaner1_id, dm_chats)
 
+    async def test_help_markdown_and_announcement_channel_button(self):
+        """Verify /help avoids broken Markdown entities and channel button is visible."""
+        await db.init_db()
+        await db.seed_default_dorm()
+        from handlers import commands
+
+        # 1. Help text uses safe backticks for underscored command and shows channel button
+        help_text, help_kb = commands.get_help_content()
+        self.assertIn("`/ai_status`", help_text)
+        # Ensure no bare /ai_status outside backticks (which breaks ParseMode.MARKDOWN)
+        self.assertNotIn("• /ai_status", help_text)
+        help_buttons = [btn for row in help_kb.inline_keyboard for btn in row]
+        self.assertTrue(any(
+            btn.text == "📢 Join Announcement Channel" and btn.url == "https://t.me/tinat_et"
+            for btn in help_buttons
+        ))
+
+        # 2. Main menu & status keyboards surface the Join Announcement Channel button
+        menu_kb = commands.get_main_menu_inline_keyboard(is_cleaner=False, dorm_code="DORM-TEST-1234")
+        menu_buttons = [btn for row in menu_kb.inline_keyboard for btn in row]
+        self.assertTrue(any(
+            btn.text == "📢 Join Announcement Channel" and btn.url == "https://t.me/tinat_et"
+            for btn in menu_buttons
+        ))
+        self.assertEqual(menu_kb.inline_keyboard[-1][0].text, "🌐 Open Dashboard")
+
+        _, status_kb = await commands.get_status_content(7220854785)
+        status_buttons = [btn for row in status_kb.inline_keyboard for btn in row]
+        self.assertTrue(any(
+            btn.text == "📢 Join Announcement Channel" and btn.url == "https://t.me/tinat_et"
+            for btn in status_buttons
+        ))
+
+        # 3. /help works in group chats and menu_help callback edits cleanly
+        group_update = MagicMock()
+        group_update.effective_user.id = 999999123
+        group_update.effective_chat.type = "supergroup"
+        group_update.effective_message.reply_text = AsyncMock()
+        await commands.help_command(group_update, MagicMock())
+        group_update.effective_message.reply_text.assert_awaited_once()
+        self.assertIn("`/ai_status`", group_update.effective_message.reply_text.call_args.args[0])
+
+        cb_update = MagicMock()
+        cb_update.callback_query.data = "menu_help"
+        cb_update.callback_query.from_user.id = 7220854785
+        cb_update.callback_query.answer = AsyncMock()
+        cb_update.callback_query.edit_message_text = AsyncMock()
+        await commands.menu_callback_handler(cb_update, MagicMock())
+        cb_update.callback_query.answer.assert_awaited_once()
+        cb_update.callback_query.edit_message_text.assert_awaited_once()
+
 if __name__ == "__main__":
     unittest.main()

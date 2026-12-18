@@ -293,6 +293,10 @@ _raw_dash = os.getenv("DASHBOARD_URL", "https://inspector.app.aletcloud.com").rs
 if "dorm-inspector-bot" in _raw_dash or not _raw_dash.startswith("http"):
     _raw_dash = "https://inspector.app.aletcloud.com"
 DASHBOARD_URL = _raw_dash
+ANNOUNCEMENT_CHANNEL_URL = (
+    os.getenv("ANNOUNCEMENT_CHANNEL_URL", "https://t.me/tinat_et").strip().strip('"').strip("'")
+    or "https://t.me/tinat_et"
+)
 
 def get_dorm_dashboard_url(dorm_code: Optional[str]) -> Optional[str]:
     """Return a dorm-scoped dashboard URL, or None when no unique code is available."""
