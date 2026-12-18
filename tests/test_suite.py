@@ -3625,5 +3625,64 @@ class TestDormInspectorBot(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(sent, 0)
         self.assertEqual(ctx.bot.send_message.await_count, 1)
 
+        # 6. Once the dorm sets an AI key (even before cap is hit), nudges stop immediately
+        await db.set_setting(f"ai_setup_nudge_count_{no_ai_dorm}", "1")
+        await db.set_setting(f"ai_setup_nudge_next_{no_ai_dorm}", (daytime_due + timedelta(days=1)).isoformat())
+        await db.set_dorm_ai_key(no_ai_dorm, "gsk_now_configured_123456")
+        sent = await scheduler.maybe_send_dorm_ai_setup_nudges(ctx, now=daytime_due + timedelta(days=2))
+        self.assertEqual(sent, 0)
+        self.assertEqual(ctx.bot.send_message.await_count, 1)
+
+    async def test_bot_understands_configured_ai_provider_and_model(self):
+        """Verify provider/model detection, optional model override, context injection, and /ai_status."""
+        await db.init_db()
+        from handlers import admin, ai_chat
+        from services import ai_service
+
+        # 1. Key prefix resolution across providers
+        self.assertEqual(ai_service.resolve_provider_from_key("AIzaSyTest12345"), "gemini")
+        self.assertEqual(ai_service.resolve_provider_from_key("gsk_test12345"), "groq")
+        self.assertEqual(ai_service.resolve_provider_from_key("sk-or-v1-test12345"), "openrouter")
+        self.assertEqual(ai_service.resolve_provider_from_key("sk-ant-api03-test12345"), "anthropic")
+        self.assertEqual(ai_service.resolve_provider_from_key("sk-proj-test12345"), "openai")
+
+        dorm_id = -1007788990
+        admin_id = 778899001
+        await db.create_or_update_dorm(dorm_id=dorm_id, admin_id=admin_id, dorm_name="AI Model Dorm", status="active")
+        await db.add_dorm_member(dorm_id, admin_id, "AdminUser", chat_id=admin_id, is_admin=1)
+
+        # 2. /set_ai_key with explicit optional model sets provider + preferred model
+        upd = MagicMock()
+        upd.effective_user.id = admin_id
+        upd.effective_chat.id = dorm_id
+        upd.effective_chat.type = "supergroup"
+        upd.effective_chat.send_message = AsyncMock()
+        upd.effective_message.delete = AsyncMock()
+        ctx = MagicMock()
+        ctx.args = ["gsk_test_model_123456", "llama-3.3-70b-versatile"]
+
+        await admin.set_ai_key_command(upd, ctx)
+        sent_msg = upd.effective_chat.send_message.call_args.args[0]
+        self.assertIn("Groq Cloud", sent_msg)
+        self.assertIn("llama-3.3-70b-versatile", sent_msg)
+
+        # 3. Context + /ai_status + fallback reply reflect configured provider & model
+        dorm_ctx = await ai_service.build_dorm_context(dorm_id, user_id=admin_id)
+        self.assertIn("AI Engine Configured: Groq Cloud | Model: llama-3.3-70b-versatile", dorm_ctx)
+
+        fb = ai_service.fallback_inspector_reply("which AI model are you using?", dorm_ctx)
+        self.assertIn("Groq Cloud", fb)
+        self.assertIn("llama-3.3-70b-versatile", fb)
+
+        status_upd = MagicMock()
+        status_upd.effective_user.id = admin_id
+        status_upd.effective_chat.id = dorm_id
+        status_upd.effective_chat.type = "supergroup"
+        status_upd.effective_message.reply_text = AsyncMock()
+        await ai_chat.ai_status_command(status_upd, MagicMock())
+        status_msg = status_upd.effective_message.reply_text.call_args.args[0]
+        self.assertIn("Active Model:", status_msg)
+        self.assertIn("llama-3.3-70b-versatile", status_msg)
+
 if __name__ == "__main__":
     unittest.main()

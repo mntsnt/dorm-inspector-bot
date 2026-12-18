@@ -311,22 +311,21 @@ async def ai_status_command(update: Update, context: ContextTypes.DEFAULT_TYPE) 
             return
     dorm_name = dorm["dorm_name"]
 
-    from services.ai_service import get_available_ai_providers, get_api_key
-    dorm_key = await db.get_dorm_ai_key(target_dorm_id)
-
-    default_gid = getattr(config, "DEFAULT_GROUP_ID", -1002378440774)
-    is_primary = target_dorm_id in (default_gid, getattr(config, "GROUP_ID", 0), 0)
-
-    providers = get_available_ai_providers(dorm_key=dorm_key, allow_env_fallback=is_primary)
+    from services.ai_service import get_dorm_ai_model_info
+    model_info = await get_dorm_ai_model_info(target_dorm_id)
+    providers = model_info["providers"]
 
     if providers:
         active_provider, active_key = providers[0]
-        key_source = "Dorm Database (/set_ai_key)" if dorm_key else ("Server Environment (.env)" if is_primary else "None")
+        key_source = model_info["source"]
+        active_model = model_info["model"]
 
         if active_provider == "groq":
             provider_desc = "Groq Cloud (LLaMA 3.3 / Qwen - Free & Ultra-Fast)"
         elif active_provider == "openrouter":
             provider_desc = "OpenRouter (Free Tier Models)"
+        elif active_provider == "anthropic":
+            provider_desc = "Anthropic Claude"
         elif active_provider == "openai":
             provider_desc = "OpenAI (gpt-4o-mini)"
         else:
@@ -342,6 +341,7 @@ async def ai_status_command(update: Update, context: ContextTypes.DEFAULT_TYPE) 
         details = (
             f"• **Dorm:** {dorm_name}\n"
             f"• **Provider:** {provider_desc}\n"
+            f"• **Active Model:** `{active_model}`\n"
             f"• **API Key:** `{masked}` (Source: {key_source})\n"
             f"{failover_str}"
             f"• **Conversational Mode:** ChatGPT-style multi-turn memory active\n\n"

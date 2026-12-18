@@ -3,6 +3,7 @@ AI Service Module for Dorm Inspector Bot.
 Supports Google Gemini and OpenAI REST APIs with live dorm context.
 """
 
+import contextvars
 import logging
 import os
 import re
@@ -13,6 +14,43 @@ import config
 import db
 
 logger = logging.getLogger(__name__)
+_last_used_ai_model: contextvars.ContextVar[Optional[Tuple[str, str]]] = contextvars.ContextVar(
+    "last_used_ai_model", default=None
+)
+
+PROVIDER_LABELS: Dict[str, str] = {
+    "gemini": "Google Gemini",
+    "groq": "Groq Cloud",
+    "openrouter": "OpenRouter",
+    "openai": "OpenAI",
+    "anthropic": "Anthropic Claude",
+}
+
+PROVIDER_MODELS: Dict[str, List[str]] = {
+    "gemini": [
+        "gemini-flash-lite-latest",
+        "gemini-3.1-flash-lite-preview",
+        "gemini-3-flash-preview",
+        "gemini-flash-latest",
+        "gemini-pro-latest",
+    ],
+    "groq": [
+        "qwen/qwen3.8-27b",
+        "openai/gpt-oss-120b",
+        "openai/gpt-oss-20b",
+        "llama-3.3-70b-versatile",
+        "llama-3.1-8b-instant",
+    ],
+    "openrouter": [
+        "meta-llama/llama-3.3-70b-instruct:free",
+        "google/gemini-2.0-flash-exp:free",
+    ],
+    "openai": ["gpt-4o-mini"],
+    "anthropic": [
+        "claude-3-5-haiku-latest",
+        "claude-3-5-sonnet-latest",
+    ],
+}
 
 def _choose_fresh_reply(
     replies: List[str],
@@ -50,9 +88,64 @@ def resolve_provider_from_key(key: str) -> str:
         return "groq"
     elif clean.startswith("sk-or-"):
         return "openrouter"
+    elif clean.startswith("sk-ant-"):
+        return "anthropic"
     elif clean.startswith("sk-"):
         return "openai"
     return "gemini"
+
+
+def get_provider_models(provider: str, preferred_model: Optional[str] = None) -> List[str]:
+    """Return ordered model candidates for provider, prioritizing preferred_model when set."""
+    base = list(PROVIDER_MODELS.get(provider, []))
+    pref = (preferred_model or "").strip()
+    if pref:
+        return [pref] + [m for m in base if m != pref]
+    return base
+
+
+async def get_dorm_ai_model_info(dorm_id: int) -> Dict[str, Any]:
+    """Return resolved AI provider, active/preferred model, and key source for a dorm."""
+    default_gid = getattr(config, "DEFAULT_GROUP_ID", -1002378440774)
+    dorm_key = await db.get_dorm_ai_key(dorm_id)
+    is_primary = dorm_id in (default_gid, getattr(config, "GROUP_ID", 0), 0)
+    providers = get_available_ai_providers(dorm_key=dorm_key, allow_env_fallback=is_primary)
+
+    if not providers:
+        return {
+            "configured": False,
+            "provider": None,
+            "provider_label": "Offline Rules Script",
+            "model": "none",
+            "source": "None",
+            "providers": [],
+        }
+
+    active_provider, active_key = providers[0]
+    preferred_raw = await db.get_setting(f"ai_preferred_model_{dorm_id}")
+    preferred_model = (preferred_raw or "").strip() or None
+
+    active_model = None
+    active_raw = await db.get_setting(f"ai_active_model_{dorm_id}")
+    if active_raw and ":" in active_raw:
+        rec_provider, rec_model = active_raw.split(":", 1)
+        if rec_provider == active_provider and rec_model.strip():
+            active_model = rec_model.strip()
+
+    default_models = PROVIDER_MODELS.get(active_provider, [])
+    resolved_model = preferred_model or active_model or (default_models[0] if default_models else active_provider)
+    source = "Dorm Database (/set_ai_key)" if dorm_key else ("Server Environment (.env)" if is_primary else "None")
+
+    return {
+        "configured": True,
+        "provider": active_provider,
+        "provider_label": PROVIDER_LABELS.get(active_provider, active_provider.capitalize()),
+        "model": resolved_model,
+        "preferred_model": preferred_model,
+        "source": source,
+        "active_key": active_key,
+        "providers": providers,
+    }
 
 def get_available_ai_providers(dorm_key: Optional[str] = None, allow_env_fallback: bool = True) -> List[Tuple[str, str]]:
     """
@@ -97,7 +190,13 @@ def get_available_ai_providers(dorm_key: Optional[str] = None, allow_env_fallbac
             providers.append(("openrouter", openrouter_k))
             seen_keys.add(openrouter_k)
 
-        # 4. OpenAI
+        # 4. Anthropic Claude
+        anthropic_k = (os.getenv("ANTHROPIC_API_KEY") or "").strip().strip('"').strip("'")
+        if anthropic_k and anthropic_k not in seen_keys:
+            providers.append(("anthropic", anthropic_k))
+            seen_keys.add(anthropic_k)
+
+        # 5. OpenAI
         openai_k = (os.getenv("OPENAI_API_KEY") or "").strip().strip('"').strip("'")
         if openai_k and openai_k not in seen_keys:
             providers.append(("openai", openai_k))
@@ -377,9 +476,22 @@ async def build_dorm_context(dorm_id: int, user_id: Optional[int] = None) -> str
         else "Dorm Code: Unavailable\nWebsite: Unavailable (no unique dorm code configured)\n"
     )
 
+    try:
+        model_info = await get_dorm_ai_model_info(dorm_id)
+        if model_info["configured"]:
+            ai_engine_line = (
+                f"AI Engine Configured: {model_info['provider_label']} | "
+                f"Model: {model_info['model']} (Source: {model_info['source']})\n"
+            )
+        else:
+            ai_engine_line = "AI Engine Configured: None (Offline Fallback Mode)\n"
+    except Exception:
+        ai_engine_line = "AI Engine Configured: Unknown\n"
+
     return (
         f"Dorm: {d_name}\n"
         f"{dashboard_context}"
+        f"{ai_engine_line}"
         f"Today's Date: {today_str}\n"
         f"All Roommates: {all_roommates_str}\n"
         f"Telegram Username Directory (Use ONLY when urgently summoning someone to look at the chat): {uname_dir_str}\n"
@@ -466,7 +578,8 @@ SYSTEM_PROMPT = (
     "     * Alerting the approver that cleaning photos were submitted and they must inspect (e.g. '@hassan_k look at the chat and inspect the proof now').\n"
     "     * Warning someone about impending fines or penalties.\n"
     "     * When another roommate in the chat asks you to ping, summon, or alert someone to look at the chat.\n"
-    "   - In all normal chats and routine questions, strictly use their real name."
+    "   - In all normal chats and routine questions, strictly use their real name.\n"
+    "10. SELF-AWARENESS OF CONFIGURED AI MODEL: If a user asks which AI provider or model is configured or powering you, state the exact provider and model shown in 'AI Engine Configured' in LIVE DORM CONTEXT instead of guessing."
 )
 
 def extract_gemini_text(data: Any) -> str:
@@ -721,7 +834,11 @@ def fallback_inspector_reply(
             return "This dorm's dashboard link is unavailable because it has no unique dorm code configured. Ask the dorm admin to check /code."
         return f"Dorm code is {dorm_code}. View live status at {website}."
 
-    # 9b. Question about AI status, why repeating, or if AI is working
+    # 9b. Question about which AI model is set, AI status, why repeating, or if AI is working
+    if any(k in p_lower for k in ("which model", "what model", "what ai model", "which ai model", "ai model are you", "model is set", "what ai are you")):
+        ai_engine_desc = context_lines.get("AI Engine Configured", "None configured")
+        return f"Configured AI engine for this dorm: {ai_engine_desc}. Check /ai_status anytime for live provider details."
+
     if any(k in p_lower for k in ("is the ai", "is ai", "ai work", "why do you repeat", "saying the same", "same thing", "are you real", "are you a bot", "are you broken", "ai status", "ai broken", "not working")):
         return (
             f"Listen up, {user_name}! Live AI is unavailable for this request, so I am using built-in responses. "
@@ -839,7 +956,8 @@ async def query_gemini(
     user_prompt: str,
     dorm_context: str,
     user_name: str,
-    history: Optional[List[Dict[str, Any]]] = None
+    history: Optional[List[Dict[str, Any]]] = None,
+    preferred_model: Optional[str] = None
 ) -> str:
     """Send question to Google Gemini API with conversational memory and wide perspective."""
     clean_key = api_key.strip().strip('"').strip("'").replace(" ", "").replace("\r", "").replace("\n", "")
@@ -918,14 +1036,11 @@ async def query_gemini(
         "gemini-3.1-flash-lite-preview",
         "gemini-flash-latest",
     ]
+    if preferred_model:
+        pref = preferred_model.strip()
+        interactions_models = [pref] + [m for m in interactions_models if m != pref]
 
-    generate_models = [
-        "gemini-flash-lite-latest",
-        "gemini-3.1-flash-lite-preview",
-        "gemini-3-flash-preview",
-        "gemini-flash-latest",
-        "gemini-pro-latest",
-    ]
+    generate_models = get_provider_models("gemini", preferred_model=preferred_model)
 
     last_resp = None
 
@@ -942,6 +1057,7 @@ async def query_gemini(
                 if resp.status_code == 200:
                     text = extract_gemini_text(resp.json())
                     if text:
+                        _last_used_ai_model.set(("gemini", model))
                         return text
                 last_resp = resp
                 err_text = ""
@@ -979,6 +1095,7 @@ async def query_gemini(
                 if resp.status_code == 200:
                     text = extract_gemini_text(resp.json())
                     if text:
+                        _last_used_ai_model.set(("gemini", model))
                         return text
 
                 # If system_instruction is not supported by endpoint, retry with flat prompt_text
@@ -995,6 +1112,7 @@ async def query_gemini(
                     if resp_flat.status_code == 200:
                         text = extract_gemini_text(resp_flat.json())
                         if text:
+                            _last_used_ai_model.set(("gemini", model))
                             return text
 
                 last_resp = resp
@@ -1022,25 +1140,20 @@ async def query_openai(
     user_prompt: str,
     dorm_context: str,
     user_name: str,
-    history: Optional[List[Dict[str, Any]]] = None
+    history: Optional[List[Dict[str, Any]]] = None,
+    preferred_model: Optional[str] = None
 ) -> str:
     """Send question to OpenAI, Groq, or OpenRouter with conversation history."""
     clean_key = api_key.strip().strip('"').strip("'")
-    if clean_key.startswith("gsk_"):
+    provider_name = resolve_provider_from_key(clean_key)
+    if provider_name == "groq":
         url = "https://api.groq.com/openai/v1/chat/completions"
-        models_to_try = [
-            "qwen/qwen3.8-27b",
-            "openai/gpt-oss-120b",
-            "openai/gpt-oss-20b",
-            "llama-3.3-70b-versatile",
-            "llama-3.1-8b-instant",
-        ]
-    elif clean_key.startswith("sk-or-"):
+    elif provider_name == "openrouter":
         url = "https://openrouter.ai/api/v1/chat/completions"
-        models_to_try = ["meta-llama/llama-3.3-70b-instruct:free", "google/gemini-2.0-flash-exp:free"]
     else:
+        provider_name = "openai"
         url = "https://api.openai.com/v1/chat/completions"
-        models_to_try = ["gpt-4o-mini"]
+    models_to_try = get_provider_models(provider_name, preferred_model=preferred_model)
 
     headers = {
         "Authorization": f"Bearer {clean_key}",
@@ -1088,6 +1201,7 @@ async def query_openai(
                     data = resp.json()
                     choices = data.get("choices", [])
                     if choices and "message" in choices[0]:
+                        _last_used_ai_model.set((provider_name, model))
                         return choices[0]["message"]["content"].strip()
                 elif resp.status_code in (400, 404, 429, 503):
                     logger.warning("Model %s unavailable or rate limited on %s (%s). Trying fallback...", model, url, resp.status_code)
@@ -1097,6 +1211,78 @@ async def query_openai(
             except Exception as e:
                 last_exc = e
                 logger.warning("Attempt with %s failed: %s", model, e)
+        if last_exc:
+            raise last_exc
+    return ""
+
+
+async def query_anthropic(
+    api_key: str,
+    user_prompt: str,
+    dorm_context: str,
+    user_name: str,
+    history: Optional[List[Dict[str, Any]]] = None,
+    preferred_model: Optional[str] = None
+) -> str:
+    """Send question to Anthropic Messages API with conversation history."""
+    clean_key = api_key.strip().strip('"').strip("'")
+    models_to_try = get_provider_models("anthropic", preferred_model=preferred_model)
+    url = "https://api.anthropic.com/v1/messages"
+    headers = {
+        "x-api-key": clean_key,
+        "anthropic-version": "2023-06-01",
+        "content-type": "application/json",
+    }
+    system_content = f"{SYSTEM_PROMPT}\n\n=== LIVE DORM CONTEXT ===\n{dorm_context}"
+    messages: List[Dict[str, str]] = []
+    if history:
+        for h in history[-8:]:
+            role = "user" if h.get("role") == "user" else "assistant"
+            txt = h.get("content", "").strip()
+            if not txt:
+                continue
+            if role == "user" and h.get("user_name"):
+                txt = f"{h['user_name']}: {txt}"
+            if messages and messages[-1]["role"] == role:
+                messages[-1]["content"] += f"\n{txt}"
+            else:
+                messages.append({"role": role, "content": txt})
+    if messages and messages[0]["role"] != "user":
+        messages.pop(0)
+
+    curr_text = f"{user_name}: {user_prompt}"
+    if messages and messages[-1]["role"] == "user":
+        messages[-1]["content"] += f"\n{curr_text}"
+    else:
+        messages.append({"role": "user", "content": curr_text})
+
+    async with httpx.AsyncClient(timeout=15.0) as client:
+        last_exc = None
+        for model in models_to_try:
+            payload = {
+                "model": model,
+                "max_tokens": 1200,
+                "system": system_content,
+                "messages": messages,
+            }
+            try:
+                resp = await client.post(url, headers=headers, json=payload)
+                if resp.status_code == 200:
+                    data = resp.json()
+                    blocks = data.get("content", [])
+                    text_parts = [b.get("text", "") for b in blocks if isinstance(b, dict) and b.get("type") == "text"]
+                    reply = "\n".join(p for p in text_parts if p).strip()
+                    if reply:
+                        _last_used_ai_model.set(("anthropic", model))
+                        return reply
+                elif resp.status_code in (400, 404, 429, 503):
+                    logger.warning("Anthropic model %s unavailable (%s). Trying fallback...", model, resp.status_code)
+                    continue
+                else:
+                    resp.raise_for_status()
+            except Exception as e:
+                last_exc = e
+                logger.warning("Anthropic attempt with %s failed: %s", model, e)
         if last_exc:
             raise last_exc
     return ""
@@ -1163,17 +1349,38 @@ async def ask_ai(
             pass
         return reply
 
+    preferred_model: Optional[str] = None
+    try:
+        pref_raw = await db.get_setting(f"ai_preferred_model_{dorm_id}")
+        preferred_model = (pref_raw or "").strip() or None
+    except Exception:
+        pass
+
     final_reply = ""
     last_err: Optional[Exception] = None
     for provider, prov_key in available_providers:
+        _last_used_ai_model.set(None)
         try:
+            call_kwargs: Dict[str, Any] = {"history": history}
+            if preferred_model and provider == available_providers[0][0]:
+                call_kwargs["preferred_model"] = preferred_model
             if provider == "gemini":
-                raw_result = await query_gemini(prov_key, user_prompt, dorm_context, user_name, history=history)
+                raw_result = await query_gemini(prov_key, user_prompt, dorm_context, user_name, **call_kwargs)
+            elif provider == "anthropic":
+                raw_result = await query_anthropic(prov_key, user_prompt, dorm_context, user_name, **call_kwargs)
             else:
-                raw_result = await query_openai(prov_key, user_prompt, dorm_context, user_name, history=history)
+                raw_result = await query_openai(prov_key, user_prompt, dorm_context, user_name, **call_kwargs)
 
             if raw_result and raw_result.strip():
                 final_reply = sanitize_ai_response(raw_result)
+                used_pair = _last_used_ai_model.get()
+                if used_pair and used_pair[0] == provider and used_pair[1]:
+                    try:
+                        active_val = f"{provider}:{used_pair[1]}"
+                        if await db.get_setting(f"ai_active_model_{dorm_id}") != active_val:
+                            await db.set_setting(f"ai_active_model_{dorm_id}", active_val)
+                    except Exception:
+                        pass
                 logger.info("AI response successfully generated using provider '%s'", provider)
                 break
             else:

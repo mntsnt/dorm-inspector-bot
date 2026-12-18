@@ -292,12 +292,18 @@ async def set_ai_key_command(update: Update, context: ContextTypes.DEFAULT_TYPE)
     target_dorm_id = dorm["dorm_id"]
 
     if not context.args or len(context.args) < 1:
+        from services.ai_service import get_dorm_ai_model_info
         current_key = await db.get_dorm_ai_key(target_dorm_id)
-        status_str = f"Active (`...{current_key[-4:]}`)" if current_key else "Not configured"
+        model_info = await get_dorm_ai_model_info(target_dorm_id)
+        status_str = (
+            f"Active (`...{current_key[-4:]}` — {model_info['provider_label']} / `{model_info['model']}`)"
+            if current_key
+            else "Not configured"
+        )
         await message.reply_text(
             f"🔑 **Dorm AI Configuration**\n\n"
             f"Current Status: **{status_str}**\n\n"
-            f"Usage: `/set_ai_key <your_api_key>`\n"
+            f"Usage: `/set_ai_key <your_api_key> [optional_model]`\n"
             f"To remove: `/set_ai_key remove`\n\n"
             f"💡 *Tip:* Free keys can be generated at [Google AI Studio](https://aistudio.google.com/) (Gemini) or [Groq Console](https://console.groq.com/) (Llama 3.3).",
             parse_mode=ParseMode.MARKDOWN
@@ -305,6 +311,7 @@ async def set_ai_key_command(update: Update, context: ContextTypes.DEFAULT_TYPE)
         return
 
     api_key_input = context.args[0].strip()
+    preferred_model_input = context.args[1].strip() if len(context.args) > 1 and context.args[1].strip() else ""
 
     # If sent in group chat, attempt to delete message to protect the secret key from roommates
     if chat.type in ("group", "supergroup"):
@@ -315,6 +322,8 @@ async def set_ai_key_command(update: Update, context: ContextTypes.DEFAULT_TYPE)
 
     if api_key_input.lower() in ("remove", "delete", "clear", "none"):
         await db.set_dorm_ai_key(target_dorm_id, None)
+        await db.set_setting(f"ai_preferred_model_{target_dorm_id}", "")
+        await db.set_setting(f"ai_active_model_{target_dorm_id}", "")
         await chat.send_message("🗑️ AI API key removed. AI responses are now disabled for this dorm.")
         return
 
@@ -322,21 +331,22 @@ async def set_ai_key_command(update: Update, context: ContextTypes.DEFAULT_TYPE)
         await chat.send_message("⚠️ That doesn't look like a valid API key. Please check and try again.")
         return
 
-    from services.ai_service import resolve_provider_from_key
-    provider_labels = {
-        "gemini": "Google Gemini",
-        "groq": "Groq",
-        "openrouter": "OpenRouter",
-        "openai": "OpenAI",
-    }
-    provider_name = provider_labels.get(resolve_provider_from_key(api_key_input), "AI")
+    from services.ai_service import PROVIDER_LABELS, get_provider_models, resolve_provider_from_key
+    provider_key = resolve_provider_from_key(api_key_input)
+    provider_name = PROVIDER_LABELS.get(provider_key, "AI")
     await db.set_dorm_ai_key(target_dorm_id, api_key_input)
+    await db.set_setting(f"ai_preferred_model_{target_dorm_id}", preferred_model_input)
+    await db.set_setting(f"ai_active_model_{target_dorm_id}", "")
+
+    models = get_provider_models(provider_key, preferred_model=preferred_model_input or None)
+    active_model_label = models[0] if models else provider_key
 
     masked_key = f"{api_key_input[:4]}...{api_key_input[-4:]}"
     d_name = dorm.get("dorm_name") if dorm else "Your dorm"
     success_text = (
         f"✅ **{provider_name} API Key Activated for {d_name}!**\n\n"
-        f"Key: `{masked_key}`\n\n"
+        f"• **Key:** `{masked_key}`\n"
+        f"• **Model:** `{active_model_label}`\n\n"
         f"Roommates can now @mention the bot or reply to bot messages to chat with the AI! 🤖✨"
     )
     await chat.send_message(success_text, parse_mode=ParseMode.MARKDOWN)
