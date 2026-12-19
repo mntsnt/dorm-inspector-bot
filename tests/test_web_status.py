@@ -885,6 +885,28 @@ class TestWebStatusDashboard(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(st_data["status"], "completed")
             self.assertEqual(st_data["blocked"], 1)
             self.assertGreaterEqual(st_data["sent"], 2)
+
+            # 4. Standalone web process fallback: telegram_bot is None, BOT_TOKEN is set -> uses _HttpTelegramBot
+            web.app.state.telegram_bot = None
+            http_resp = MagicMock()
+            http_resp.status_code = 200
+            http_resp.json.return_value = {"ok": True, "result": {"message_id": 1}}
+            mock_http_client = MagicMock()
+            mock_http_client.__aenter__ = AsyncMock(return_value=mock_http_client)
+            mock_http_client.__aexit__ = AsyncMock(return_value=None)
+            mock_http_client.post = AsyncMock(return_value=http_resp)
+
+            with patch.object(config, "BOT_TOKEN", "123456:StandaloneWebToken"), \
+                 patch("web.httpx.AsyncClient", return_value=mock_http_client):
+                standalone_headers = {"Origin": "http://test", **self._auth_headers(config.ADMIN_ID)}
+                standalone_test = await self.client.post(
+                    "/api/admin/broadcast",
+                    headers=standalone_headers,
+                    json={"message": "Standalone test", "audience": "dms", "include_channel_button": True, "test_only": True},
+                )
+            self.assertEqual(standalone_test.status_code, 200)
+            mock_http_client.post.assert_awaited_once()
+            self.assertIn("https://api.telegram.org/bot123456:StandaloneWebToken/sendMessage", mock_http_client.post.call_args.args[0])
         finally:
             web.app.state.telegram_bot = orig_bot
 

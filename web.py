@@ -498,6 +498,102 @@ async def admin_clear_dorm_ai_key(request: Request, dorm_id: int) -> Dict[str, A
     await db.set_dorm_ai_key(dorm_id, None)
     return {"ok": True, "dorm_id": dorm_id}
 
+class _HttpTelegramBot:
+    """Lightweight async Telegram Bot API client for standalone web processes when BOT_TOKEN is set."""
+
+    def __init__(self, token: str) -> None:
+        self.token = token
+        self.base_url = f"https://api.telegram.org/bot{token}"
+
+    @staticmethod
+    def _serialize_reply_markup(reply_markup: Any) -> Optional[Dict[str, Any]]:
+        if reply_markup is None:
+            return None
+        if isinstance(reply_markup, dict):
+            return reply_markup
+        if hasattr(reply_markup, "to_dict"):
+            return reply_markup.to_dict()
+        return None
+
+    async def _post(self, method: str, payload: Dict[str, Any], files: Optional[Dict[str, Any]] = None) -> Any:
+        from telegram.error import BadRequest, Forbidden, RetryAfter, TelegramError
+
+        url = f"{self.base_url}/{method}"
+        async with httpx.AsyncClient(timeout=20.0) as client:
+            if files:
+                data = {
+                    k: (json.dumps(v) if isinstance(v, (dict, list)) else str(v))
+                    for k, v in payload.items()
+                    if v is not None
+                }
+                resp = await client.post(url, data=data, files=files)
+            else:
+                clean_payload = {k: v for k, v in payload.items() if v is not None}
+                resp = await client.post(url, json=clean_payload)
+
+        try:
+            body = resp.json()
+        except Exception:
+            body = {}
+
+        if resp.status_code == 200 and body.get("ok"):
+            return body.get("result")
+
+        desc = str(body.get("description") or resp.text or f"HTTP {resp.status_code}")
+        err_code = body.get("error_code", resp.status_code)
+        params = body.get("parameters") or {}
+        if err_code == 429 or "retry_after" in params:
+            raise RetryAfter(int(params.get("retry_after", 2)))
+        if err_code == 403 or "forbidden" in desc.lower() or "blocked" in desc.lower() or "kicked" in desc.lower():
+            raise Forbidden(desc)
+        if err_code == 400:
+            raise BadRequest(desc)
+        raise TelegramError(desc)
+
+    async def get_me(self) -> SimpleNamespace:
+        result = await self._post("getMe", {})
+        result = result or {}
+        return SimpleNamespace(
+            id=result.get("id", 0),
+            username=result.get("username", ""),
+            first_name=result.get("first_name", ""),
+        )
+
+    async def send_message(self, **kwargs: Any) -> Any:
+        payload = dict(kwargs)
+        if "reply_markup" in payload:
+            payload["reply_markup"] = self._serialize_reply_markup(payload["reply_markup"])
+        return await self._post("sendMessage", payload)
+
+    async def send_photo(self, chat_id: int, photo: Any, **kwargs: Any) -> Any:
+        payload = {"chat_id": chat_id, **kwargs}
+        if "reply_markup" in payload:
+            payload["reply_markup"] = self._serialize_reply_markup(payload["reply_markup"])
+        if hasattr(photo, "read"):
+            photo_bytes = photo.read()
+            files = {"photo": ("photo.jpg", photo_bytes, "image/jpeg")}
+            return await self._post("sendPhoto", payload, files=files)
+        payload["photo"] = photo
+        return await self._post("sendPhoto", payload)
+
+    async def get_file(self, file_id: str) -> SimpleNamespace:
+        result = await self._post("getFile", {"file_id": file_id})
+        rel_path = (result or {}).get("file_path") or ""
+        full_url = f"https://api.telegram.org/file/bot{self.token}/{rel_path.lstrip('/')}" if rel_path else ""
+        return SimpleNamespace(file_path=full_url)
+
+
+def _get_telegram_bot() -> Any:
+    """Return active application bot or an HTTP Bot API client backed by BOT_TOKEN."""
+    bot = getattr(app.state, "telegram_bot", None)
+    if bot is not None:
+        return bot
+    token = (getattr(config, "BOT_TOKEN", "") or "").strip()
+    if token:
+        return _HttpTelegramBot(token)
+    return None
+
+
 @app.post("/api/admin/dorms/{dorm_id}/announce-week", response_class=JSONResponse)
 async def admin_announce_dorm_week(request: Request, dorm_id: int) -> Dict[str, Any]:
     """Activate current week (if pending future Monday with no weeks) and push its announcement now."""
@@ -507,9 +603,9 @@ async def admin_announce_dorm_week(request: Request, dorm_id: int) -> Dict[str, 
     if not dorm:
         raise HTTPException(status_code=404, detail="Dorm not found.")
 
-    telegram_bot = getattr(app.state, "telegram_bot", None)
+    telegram_bot = _get_telegram_bot()
     if not telegram_bot:
-        raise HTTPException(status_code=503, detail="Bot connection is not active on this server.")
+        raise HTTPException(status_code=503, detail="Bot connection is not active on this server (BOT_TOKEN missing).")
 
     pairs = await db.get_dorm_pairs(dorm_id)
     members = await db.get_dorm_members(dorm_id)
@@ -602,6 +698,12 @@ async def _send_broadcast_item(
             return "failed"
         except TelegramError:
             return "failed"
+        except RuntimeError:
+            token = (getattr(config, "BOT_TOKEN", "") or "").strip()
+            if token and not isinstance(telegram_bot, _HttpTelegramBot) and attempt == 0:
+                telegram_bot = _HttpTelegramBot(token)
+                continue
+            return "failed"
         except Exception:
             return "failed"
     return "failed"
@@ -655,9 +757,9 @@ async def admin_start_broadcast(request: Request, payload: AdminBroadcastRequest
     _check_same_origin(request)
     auth_ctx = _require_platform_admin(request)
 
-    telegram_bot = getattr(app.state, "telegram_bot", None)
+    telegram_bot = _get_telegram_bot()
     if not telegram_bot:
-        raise HTTPException(status_code=503, detail="Bot connection is not active on this server.")
+        raise HTTPException(status_code=503, detail="Bot connection is not active on this server (BOT_TOKEN missing).")
 
     text = payload.message.strip()
     if not text:
@@ -1190,7 +1292,7 @@ async def get_dashboard_review_photo(
     ):
         raise HTTPException(status_code=404, detail="No pending review photo is available.")
 
-    telegram_bot = getattr(app.state, "telegram_bot", None)
+    telegram_bot = _get_telegram_bot()
     if not telegram_bot:
         raise HTTPException(status_code=503, detail="Photo review is unavailable until the bot is connected.")
     try:
@@ -1238,7 +1340,7 @@ async def approve_duty_from_dashboard(
         or not week_record.get("photo_file_id")
     ):
         raise HTTPException(status_code=409, detail="There is no pending review photo for this week.")
-    telegram_bot = getattr(app.state, "telegram_bot", None)
+    telegram_bot = _get_telegram_bot()
     if not telegram_bot:
         raise HTTPException(status_code=503, detail="Approval is unavailable until the bot is connected.")
 
