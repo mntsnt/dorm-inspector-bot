@@ -6,6 +6,7 @@ Scoper to specific dorms with automatic resolution for private chat interactions
 
 import logging
 from datetime import datetime
+import re
 from typing import Any, Dict, Optional, Tuple
 
 from telegram import InlineKeyboardButton, InlineKeyboardMarkup, Update
@@ -25,8 +26,18 @@ import db
 
 logger = logging.getLogger(__name__)
 
+_GROUP_PROOF_CAPTION_RE = re.compile(
+    r"(?:^|[\s.,!?;:])(?:/done|/submit|cleaned|cleaning|proof|inspection|duty)(?=$|[\s.,!?;:])",
+    re.IGNORECASE,
+)
+
 def _cleaning_deadline_passed(friday_date) -> bool:
-    deadline = datetime.combine(friday_date, config.CHECK_TIME)
+    tz = getattr(config, "TIMEZONE", None)
+    naive = datetime.combine(friday_date, config.CHECK_TIME.replace(tzinfo=None))
+    if tz is not None and hasattr(tz, "localize"):
+        deadline = tz.localize(naive)
+    else:
+        deadline = naive.replace(tzinfo=tz)
     return config.get_current_time() >= deadline
 
 async def _safe_edit_message(
@@ -433,13 +444,13 @@ async def photo_message_handler(update: Update, context: ContextTypes.DEFAULT_TY
     cleaner_uids = [cid for cid in (c1_id, c2_id, c3_id) if cid]
 
     is_cleaner = user.id in cleaner_uids
-    mentions_clean = any(w in caption for w in ("clean", "done", "duty", "proof", "pic", "photo", "inspection", "room", "floor"))
+    explicit_group_proof = bool(_GROUP_PROOF_CAPTION_RE.search(caption or ""))
 
-    if is_group and not is_cleaner and not mentions_clean:
-        # In a group, don't hijack unrelated photos from non-cleaners
-        return
-
-    if not is_cleaner:
+    if is_group:
+        # Never hijack random photos, screenshots, or memes posted in group chats—even from cleaners.
+        if not is_cleaner or not explicit_group_proof:
+            return
+    elif not is_cleaner:
         disp = week_info.cleaner_display
         await update.message.reply_text(
             f"ℹ️ **You are not on cleaning duty this week!**\n\n"

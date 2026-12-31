@@ -514,34 +514,58 @@ class TestDormInspectorBot(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(week["final_status"], "pending")
 
     async def test_auto_approval_after_timeout_uses_three_stars_without_approver_reward(self):
-        """Stale submitted proof is auto-approved once, with a neutral rating and no approver bonus."""
-        from scheduler import auto_approve_stale_submission
+        """Stale submitted proof NEVER auto-approves before Friday deadline + 24h, then approves once at 3 stars."""
+        from scheduler import auto_approve_stale_submission, send_dorm_friday_check
 
         await db.init_db()
         dorm_id = -1005555339
-        await db.create_or_update_dorm(dorm_id=dorm_id, admin_id=104, dorm_name="Auto Review Dorm")
+        await db.create_or_update_dorm(dorm_id=dorm_id, admin_id=104, dorm_name="Auto Review Dorm", start_date="2026-11-23")
         for user_id, name in ((102, "Cleaner A"), (103, "Cleaner B"), (104, "Approver")):
             await db.add_dorm_member(dorm_id, user_id, name)
+        await db.set_dorm_pairs(dorm_id, [(102, 103), (104, 104)])
         await db.get_or_create_week("2026-11-23", 1, 102, 103, [104], dorm_id=dorm_id)
-        submitted_at = datetime(2026, 11, 23, 10, 0, tzinfo=config.TIMEZONE)
+        submitted_at = datetime(2026, 11, 25, 10, 0, tzinfo=config.TIMEZONE)  # Wednesday
         with patch("config.get_current_time", return_value=submitted_at):
             await db.submit_photo("2026-11-23", "auto-review-photo", 102, dorm_id=dorm_id)
         week = await db.get_week("2026-11-23", dorm_id=dorm_id)
         context = MagicMock()
+        context.bot.send_message = AsyncMock()
 
         with patch("handlers.approval.publish_approved_cleaning", new_callable=AsyncMock) as publish:
-            approved = await auto_approve_stale_submission(
+            # 24h after Wednesday submission (Thursday morning, BEFORE Friday deadline) MUST NOT auto-approve!
+            early_approved = await auto_approve_stale_submission(
                 context,
                 dorm_id,
                 week,
                 now=submitted_at + timedelta(hours=24)
             )
+            self.assertFalse(early_approved)
+            publish.assert_not_awaited()
+
+            # Friday 8:00 PM check sets timeout_deadline = Saturday 8:00 PM (24h after Friday check)
+            friday_deadline = datetime(2026, 11, 27, 20, 0, tzinfo=config.TIMEZONE)
+            await send_dorm_friday_check(context, dorm_id, date(2026, 11, 27), friday_deadline)
+            week_after_fri = await db.get_week("2026-11-23", dorm_id=dorm_id)
+            self.assertEqual(week_after_fri["final_status"], "pending")
+
+            # Before Saturday 8:00 PM -> still not auto-approved
+            before_sat = datetime(2026, 11, 28, 19, 0, tzinfo=config.TIMEZONE)
+            self.assertFalse(await auto_approve_stale_submission(context, dorm_id, week_after_fri, now=before_sat))
+
+            # At Saturday 8:00 PM (24h after Friday check) -> auto-approves once without approver bonus
+            sat_cutoff = datetime(2026, 11, 28, 20, 0, tzinfo=config.TIMEZONE)
+            approved = await auto_approve_stale_submission(
+                context,
+                dorm_id,
+                week_after_fri,
+                now=sat_cutoff
+            )
 
         self.assertTrue(approved)
         publish.assert_awaited_once()
         self.assertEqual((await db.get_week("2026-11-23", dorm_id=dorm_id))["rating"], 3)
-        self.assertEqual(await db.get_tsidat_balance(dorm_id, 102), 20)
-        self.assertEqual(await db.get_tsidat_balance(dorm_id, 103), 20)
+        self.assertEqual(await db.get_tsidat_balance(dorm_id, 102), 18)  # 15 rating + 3 Wed bonus
+        self.assertEqual(await db.get_tsidat_balance(dorm_id, 103), 18)
         self.assertEqual(await db.get_tsidat_balance(dorm_id, 104), 0)
 
     async def test_three_cleaner_swap_and_response_are_supported(self):
@@ -3794,6 +3818,89 @@ class TestDormInspectorBot(unittest.IsolatedAsyncioTestCase):
         at_1830 = datetime(2026, 12, 18, 18, 30, tzinfo=config.TIMEZONE)
         self.assertFalse(await scheduler.send_dorm_friday_last_chance_reminder(ctx, dorm_id, friday, at_1830))
         self.assertEqual(ctx.bot.send_message.await_count, 2)
+
+    async def test_group_random_photo_ignored_even_from_cleaner(self):
+        """Random screenshots/memes sent in a dorm group chat must never trigger submission or completion."""
+        from handlers.cleaning import photo_message_handler
+
+        await db.init_db()
+        dorm_id = -1007778889
+        await db.create_or_update_dorm(dorm_id=dorm_id, admin_id=701, dorm_name="Group Filter Dorm", start_date="2026-12-28")
+        for uid, name in ((701, "Hassan"), (702, "Mintesnot"), (703, "Dawit"), (704, "Nahom")):
+            await db.add_dorm_member(dorm_id, uid, name, is_admin=1 if uid == 702 else 0)
+        await db.set_dorm_pairs(dorm_id, [(701, 702), (703, 704)])
+        await db.get_or_create_week("2026-12-28", 1, 701, 702, [703], dorm_id=dorm_id)
+
+        context = MagicMock()
+        context.bot.send_photo = AsyncMock()
+        context.bot.send_message = AsyncMock()
+
+        for caption in (None, "", "addis.agentinterface.dev car game", "nice room pic"):
+            upd = MagicMock()
+            upd.effective_user.id = 702  # Cleaner on duty this week!
+            upd.effective_user.first_name = "Mintesnot"
+            upd.effective_chat.type = "supergroup"
+            upd.effective_chat.id = dorm_id
+            upd.message.photo = [MagicMock(file_id="random_game_screenshot")]
+            upd.message.document = None
+            upd.message.caption = caption
+            upd.message.reply_text = AsyncMock()
+
+            with (
+                patch("config.get_current_date", return_value=date(2026, 12, 30)),
+                patch("config.get_current_time", return_value=datetime(2026, 12, 30, 9, 36, tzinfo=config.TIMEZONE)),
+            ):
+                await photo_message_handler(upd, context)
+
+            upd.message.reply_text.assert_not_called()
+
+        context.bot.send_photo.assert_not_called()
+        wk = await db.get_week("2026-12-28", dorm_id=dorm_id)
+        self.assertEqual(wk["photo_status"], "none")
+        self.assertEqual(wk["final_status"], "pending")
+        self.assertEqual(wk["done_reported"], 0)
+        self.assertIsNone(wk["photo_file_id"])
+
+    async def test_revert_erroneous_auto_approval_and_idempotency(self):
+        """Reverting DORM-4WFA-TLDX Week 6 false auto-approval restores pending state & exact Tsidat balances once."""
+        await db.init_db()
+        dorm_id = -1002378440774
+        await db.create_or_update_dorm(dorm_id=dorm_id, admin_id=6163528558, dorm_name="Dorm Cleaning Schedule", start_date="2026-11-23")
+        await db.add_dorm_member(dorm_id, 1359460823, "Hassan")
+        await db.add_dorm_member(dorm_id, 6163528558, "Mintesnot", is_admin=1)
+        await db.add_dorm_member(dorm_id, 1434634789, "Dawit")
+        await db.add_tsidat_tokens(dorm_id, 1359460823, 34)
+        await db.add_tsidat_tokens(dorm_id, 6163528558, 29)
+        await db.get_or_create_week("2026-12-28", 6, 1359460823, 6163528558, [1434634789], dorm_id=dorm_id)
+
+        with patch("config.get_current_time", return_value=datetime(2026, 12, 30, 9, 36, tzinfo=config.TIMEZONE)):
+            await db.submit_photo("2026-12-28", "bad_car_pic", 6163528558, dorm_id=dorm_id)
+        await db.approve_week_and_award_tokens(
+            "2026-12-28",
+            dorm_id=dorm_id,
+            rating=3,
+            review_text="Auto-approved at 3 stars after 24 hours without an approver decision.",
+            award_approver_bonus=False,
+        )
+        self.assertEqual(await db.get_tsidat_balance(dorm_id, 1359460823), 52)
+        self.assertEqual(await db.get_tsidat_balance(dorm_id, 6163528558), 47)
+
+        reverted = await db.revert_erroneous_auto_approval(dorm_id, "2026-12-28")
+        self.assertIsNotNone(reverted)
+        self.assertEqual(reverted["tokens_reverted"], 18)
+        self.assertEqual(reverted["approver_name"], "Dawit")
+        self.assertEqual(await db.get_tsidat_balance(dorm_id, 1359460823), 34)
+        self.assertEqual(await db.get_tsidat_balance(dorm_id, 6163528558), 29)
+
+        wk = await db.get_week("2026-12-28", dorm_id=dorm_id)
+        self.assertEqual(wk["final_status"], "pending")
+        self.assertEqual(wk["photo_status"], "none")
+        self.assertEqual(wk["done_reported"], 0)
+        self.assertIsNone(wk["photo_file_id"])
+
+        # Running a second time is strictly a no-op
+        self.assertIsNone(await db.revert_erroneous_auto_approval(dorm_id, "2026-12-28"))
+        self.assertEqual(await db.get_tsidat_balance(dorm_id, 1359460823), 34)
 
 if __name__ == "__main__":
     unittest.main()

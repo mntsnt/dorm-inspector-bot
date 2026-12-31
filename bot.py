@@ -127,6 +127,44 @@ async def post_init(application: Application) -> None:
         await db.seed_default_dorm()
     except Exception as exc:
         logger.warning("Default dorm seeding skipped on startup due to error: %s", exc)
+
+    # Revert the Dec 30-31 erroneous group-photo auto-approval for DORM-4WFA-TLDX and apologize once
+    try:
+        target_gid = -1002378440774
+        target_week = "2026-12-28"
+        reverted = await db.revert_erroneous_auto_approval(dorm_id=target_gid, week_start=target_week)
+        apology_key = f"apology_sent_auto_approve_{target_gid}_{target_week}"
+        if reverted and await db.get_setting(apology_key) != "1":
+            cleaners_disp = " & ".join(reverted.get("cleaner_names") or ["Hassan", "Mintesnot"])
+            approver_disp = reverted.get("approver_name") or "Dawit"
+            tokens_rev = reverted.get("tokens_reverted") or 18
+            week_num = reverted.get("week_number") or 6
+            apology_msg = (
+                f"🙏 **Correction & Apology (Week {week_num} Cleaning)**\n\n"
+                f"Sorry everyone! Earlier the bot mistakenly treated an unrelated photo posted in this group chat as cleaning proof "
+                f"and auto-marked **{cleaners_disp}** as completed before the Friday 8:00 PM deadline.\n\n"
+                f"That false approval and the **+{tokens_rev} Tsidat tokens** each have been reverted, and the bugs are now fixed:\n"
+                "• Casual photos posted in the group chat will no longer be picked up as cleaning proof.\n"
+                "• Weeks will never be auto-completed before the Friday deadline + review window.\n\n"
+                f"**Current Week {week_num} Status:** In progress until **Friday 8:00 PM** "
+                f"(Cleaners: **{cleaners_disp}** | Approver: **{approver_disp}**). "
+                "Please clean and submit your real photo privately in DM using `/done`."
+            )
+            from types import SimpleNamespace
+            from scheduler import post_group_announcement_safe
+            ok_sent, send_detail = await post_group_announcement_safe(
+                SimpleNamespace(bot=application.bot),
+                target_gid,
+                reverted.get("topic_id"),
+                apology_msg,
+            )
+            if ok_sent:
+                await db.set_setting(apology_key, "1")
+                logger.info("Sent correction & apology notice to dorm %s (%s).", target_gid, send_detail)
+            else:
+                logger.warning("Failed to send correction & apology notice to dorm %s: %s", target_gid, send_detail)
+    except Exception as exc:
+        logger.warning("Auto-approval recovery check failed: %s", exc)
     logger.info("Default Dorm Group ID: %s (Topic ID: %s)", config.GROUP_ID, config.TOPIC_ID if config.TOPIC_ID is not None else "None/General")
     logger.info("Default Admin User ID: %s", config.ADMIN_ID)
 

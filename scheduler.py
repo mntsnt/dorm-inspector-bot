@@ -668,13 +668,12 @@ async def send_dorm_friday_check(
     if not week_record or week_record.get("final_status") != "pending":
         return False
 
-    deadline = datetime.combine(week_info.friday_date, config.CHECK_TIME)
+    deadline = _localize_dt(week_info.friday_date, config.CHECK_TIME)
     if now_time < deadline:
         return False
 
     if week_record.get("photo_status") == "submitted":
-        submitted_at = _parse_local_datetime(week_record.get("photo_submitted_at"))
-        timeout_at = submitted_at + timedelta(hours=24) if submitted_at else now_time + timedelta(hours=24)
+        timeout_at = max(now_time, deadline) + timedelta(hours=24)
         if not await db.claim_week_friday_prompt(
             week_info.week_start,
             dorm_id=dorm_id,
@@ -696,7 +695,7 @@ async def send_dorm_friday_check(
             approver_id,
             approver_name,
             f"Friday review: proof was submitted by **{week_info.cleaner_display}**, but no decision is recorded yet. "
-            "Please review it now. If it remains pending 24 hours after submission, the bot will auto-approve it at 3 stars.",
+            "Please review it now. If it remains pending 24 hours after this Friday check, the bot will auto-approve it at 3 stars.",
             reply_markup=review_keyboard,
             dorm_id=dorm_id,
             topic_id=topic_id,
@@ -761,7 +760,7 @@ async def auto_approve_stale_submission(
     week_record: Dict[str, Any],
     now: Optional[datetime] = None
 ) -> bool:
-    """Auto-approve submitted proof after its 24-hour review window expires."""
+    """Auto-approve submitted proof ONLY after Friday deadline + 24-hour post-deadline review window expires."""
     if (
         week_record.get("final_status") != "pending"
         or week_record.get("photo_status") != "submitted"
@@ -770,11 +769,17 @@ async def auto_approve_stale_submission(
 
     timeout_at = _parse_local_datetime(week_record.get("timeout_deadline"))
     if not timeout_at:
-        submitted_at = _parse_local_datetime(week_record.get("photo_submitted_at"))
-        if not submitted_at:
-            return False
-        timeout_at = submitted_at + timedelta(hours=24)
-    if (now or config.get_current_time()) < timeout_at:
+        # Never auto-approve before Friday's check sets timeout_deadline.
+        return False
+
+    try:
+        week_start_date = datetime.strptime(str(week_record["week_start"]), "%Y-%m-%d").date()
+        friday_deadline = _localize_dt(week_start_date + timedelta(days=4), config.CHECK_TIME)
+        effective_timeout = max(timeout_at, friday_deadline + timedelta(hours=24))
+    except (KeyError, ValueError, TypeError):
+        effective_timeout = timeout_at
+
+    if (now or config.get_current_time()) < effective_timeout:
         return False
 
     review_text = "Auto-approved at 3 stars after 24 hours without an approver decision."

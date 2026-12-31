@@ -2913,6 +2913,126 @@ async def approve_week_and_award_tokens(
         notify_dorm_change(resolved_id)
     return reward
 
+
+def _revert_erroneous_auto_approval_sync(dorm_id: int, week_start: str) -> Optional[Dict[str, Any]]:
+    """
+    Revert a premature fallback auto-approval for a specific dorm/week once.
+    Only acts when final_status='completed', photo_status='approved', and review_text
+    matches the automated 3-star fallback text.
+    """
+    setting_key = f"reverted_auto_approve_{dorm_id}_{week_start}"
+    auto_text = "Auto-approved at 3 stars after 24 hours without an approver decision."
+    with _get_connection() as conn:
+        cursor = conn.cursor()
+        cursor.execute("SELECT value FROM settings WHERE key = ?", (setting_key,))
+        flag_row = cursor.fetchone()
+        if flag_row and flag_row["value"] == "1":
+            return None
+
+        cursor.execute(
+            """
+            SELECT * FROM weeks
+            WHERE dorm_id = ?
+              AND week_start = ?
+              AND final_status = 'completed'
+              AND photo_status = 'approved'
+              AND review_text = ?;
+            """,
+            (dorm_id, week_start, auto_text),
+        )
+        week = cursor.fetchone()
+        if not week:
+            return None
+
+        stars = int(week["rating"] or 3)
+        early_bonus = int(week["early_bonus"] or 0)
+        tokens_to_revert = stars * 5 + early_bonus
+
+        cleaner_ids = [
+            int(cid)
+            for cid in (
+                week["cleaner1_id"],
+                week["cleaner2_id"],
+                week["cleaner3_id"] if "cleaner3_id" in week.keys() else 0,
+            )
+            if cid
+        ]
+        cleaner_names: List[str] = []
+        for cid in cleaner_ids:
+            cursor.execute(
+                "SELECT name, tsidat_balance FROM dorm_members WHERE dorm_id = ? AND user_id = ?",
+                (dorm_id, cid),
+            )
+            m_row = cursor.fetchone()
+            if m_row:
+                cleaner_names.append(m_row["name"])
+                new_bal = max(0, int(m_row["tsidat_balance"] or 0) - tokens_to_revert)
+                cursor.execute(
+                    "UPDATE dorm_members SET tsidat_balance = ? WHERE dorm_id = ? AND user_id = ?",
+                    (new_bal, dorm_id, cid),
+                )
+
+        approver_name = "the approver"
+        if week["approver_id"]:
+            cursor.execute(
+                "SELECT name FROM dorm_members WHERE dorm_id = ? AND user_id = ?",
+                (dorm_id, week["approver_id"]),
+            )
+            a_row = cursor.fetchone()
+            if a_row:
+                approver_name = a_row["name"]
+
+        cursor.execute("SELECT topic_id, dorm_name FROM dorms WHERE dorm_id = ?", (dorm_id,))
+        d_row = cursor.fetchone()
+
+        cursor.execute(
+            """
+            UPDATE weeks
+            SET final_status = 'pending',
+                photo_status = 'none',
+                photo_file_id = NULL,
+                photo_submitted_at = NULL,
+                photo_submitted_by = NULL,
+                done_reported = 0,
+                done_reported_at = NULL,
+                early_bonus = 0,
+                rating = 5,
+                review_text = NULL,
+                approver_final_decision = NULL,
+                approver_decided_at = NULL,
+                timeout_deadline = NULL
+            WHERE dorm_id = ? AND week_start = ? AND final_status = 'completed';
+            """,
+            (dorm_id, week_start),
+        )
+        cursor.execute(
+            """
+            INSERT INTO settings (key, value, updated_at)
+            VALUES (?, '1', CURRENT_TIMESTAMP)
+            ON CONFLICT(key) DO UPDATE SET value = '1', updated_at = CURRENT_TIMESTAMP;
+            """,
+            (setting_key,),
+        )
+        conn.commit()
+        return {
+            "dorm_id": dorm_id,
+            "dorm_name": (d_row["dorm_name"] if d_row else "Dorm"),
+            "topic_id": (d_row["topic_id"] if d_row else None),
+            "week_number": int(week["week_number"] or 0),
+            "week_start": week_start,
+            "cleaner_names": cleaner_names,
+            "approver_name": approver_name,
+            "tokens_reverted": tokens_to_revert,
+        }
+
+
+async def revert_erroneous_auto_approval(dorm_id: int, week_start: str) -> Optional[Dict[str, Any]]:
+    resolved_id = _resolve_dorm_id(dorm_id)
+    res = await asyncio.to_thread(_revert_erroneous_auto_approval_sync, resolved_id, week_start)
+    if res is not None:
+        notify_dorm_change(resolved_id)
+    return res
+
 def _reject_week_photo_sync(week_start: str, dorm_id: int) -> bool:
     default_gid = getattr(config, "DEFAULT_GROUP_ID", -1002378440774)
     target_id = dorm_id if dorm_id not in (0, None) else default_gid
