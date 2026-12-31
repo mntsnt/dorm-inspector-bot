@@ -12,6 +12,7 @@ from typing import Any, Dict, Optional, Tuple
 from telegram import InlineKeyboardButton, InlineKeyboardMarkup, Update
 from telegram.constants import ParseMode
 from telegram.error import BadRequest, TelegramError
+from telegram.helpers import escape_markdown
 from telegram.ext import (
     Application,
     CallbackQueryHandler,
@@ -27,7 +28,7 @@ import db
 logger = logging.getLogger(__name__)
 
 _GROUP_PROOF_CAPTION_RE = re.compile(
-    r"(?:^|[\s.,!?;:])(?:/done|/submit|cleaned|cleaning|proof|inspection|duty)(?=$|[\s.,!?;:])",
+    r"(?:^|[\s.,!?;:])(?:/done|/submit|done|cleaned|cleaning|proof|inspection|duty)(?=$|[\s.,!?;:])",
     re.IGNORECASE,
 )
 
@@ -305,8 +306,8 @@ async def handle_cleaner_done(
         )
         await msg.reply_text(
             f"{submitter_name} already submitted the shared cleaning photo. "
-            "Both cleaners are done cleaning; no second photo is needed. "
-            "The approver will review the submitted proof."
+            "No second photo is needed — the approver will review it, "
+            "or just send a new photo here in DM if you want to replace it."
         )
         return
 
@@ -352,13 +353,24 @@ async def _send_review_media_to_approver(
 ) -> None:
     """Send submitted cleaning proof privately to the approver."""
     if is_document:
-        await bot.send_document(
-            chat_id=approver_id,
-            document=file_id,
-            caption=caption,
-            reply_markup=reply_markup,
-            parse_mode=ParseMode.MARKDOWN,
-        )
+        try:
+            await bot.send_document(
+                chat_id=approver_id,
+                document=file_id,
+                caption=caption,
+                reply_markup=reply_markup,
+                parse_mode=ParseMode.MARKDOWN,
+            )
+        except BadRequest as br:
+            if "parse entities" in str(br).lower():
+                await bot.send_document(
+                    chat_id=approver_id,
+                    document=file_id,
+                    caption=caption,
+                    reply_markup=reply_markup,
+                )
+            else:
+                raise
         return
     try:
         await bot.send_photo(
@@ -377,6 +389,13 @@ async def _send_review_media_to_approver(
                 caption=caption,
                 reply_markup=reply_markup,
                 parse_mode=ParseMode.MARKDOWN,
+            )
+        elif "parse entities" in err_l:
+            await bot.send_photo(
+                chat_id=approver_id,
+                photo=file_id,
+                caption=caption,
+                reply_markup=reply_markup,
             )
         else:
             raise
@@ -417,7 +436,7 @@ async def photo_message_handler(update: Update, context: ContextTypes.DEFAULT_TY
         dorm, _ = resolved
         dorm_id = dorm["dorm_id"]
 
-    topic_id = dorm.get("topic_id")
+    topic_id = dorm.get("topic_id") or None
 
     pairs = await db.get_dorm_pairs(dorm_id)
     members = await db.get_dorm_members(dorm_id)
@@ -474,10 +493,9 @@ async def photo_message_handler(update: Update, context: ContextTypes.DEFAULT_TY
 
     is_resubmit = False
     if week_record.get("photo_status") == "submitted":
-        if user.id == week_record.get("photo_submitted_by"):
-            is_resubmit = await db.resubmit_pending_photo(
-                week_info.week_start, photo_file_id, user.id, dorm_id=dorm_id
-            )
+        is_resubmit = await db.resubmit_pending_photo(
+            week_info.week_start, photo_file_id, user.id, dorm_id=dorm_id
+        )
         if not is_resubmit:
             submitter_name = members_by_id.get(
                 week_record.get("photo_submitted_by"),
@@ -509,6 +527,11 @@ async def photo_message_handler(update: Update, context: ContextTypes.DEFAULT_TY
         active_week.get("done_reported_at") or active_week.get("photo_submitted_at")
     )
 
+    safe_submitter = escape_markdown(submitter_name or "Cleaner")
+    safe_cleaners = escape_markdown(c_disp or "Cleaners")
+    safe_dorm = escape_markdown(dorm.get("dorm_name") or "Dorm")
+    safe_approver = escape_markdown(approver_name or "Approver")
+
     approver_keyboard = InlineKeyboardMarkup([
         [
             InlineKeyboardButton("⭐ Approve", callback_data=f"approve_{dorm_id}_{week_info.week_start}", style="success"),
@@ -520,7 +543,7 @@ async def photo_message_handler(update: Update, context: ContextTypes.DEFAULT_TY
     approver_dm_sent = False
     if approver_id:
         approver_caption = (
-            f"Photo submitted by **{submitter_name}** for **{c_disp}** ({dorm['dorm_name']}).\n"
+            f"Photo submitted by **{safe_submitter}** for **{safe_cleaners}** ({safe_dorm}).\n"
             f"Cleaned at **{cleaned_at or 'time not recorded'}**.\n"
             "One approved photo completes duty for the assigned cleaners. Please approve or reject:"
         )
@@ -541,15 +564,15 @@ async def photo_message_handler(update: Update, context: ContextTypes.DEFAULT_TY
     if is_group:
         if approver_dm_sent:
             group_notice = (
-                f"📸 **Cleaning Photo Received** (from {submitter_name} for **{c_disp}**, {cleaned_at}).\n"
-                f"Sent privately to **{approver_name}** for approval."
+                f"📸 **Cleaning Photo Received** (from {safe_submitter} for **{safe_cleaners}**, {cleaned_at}).\n"
+                f"Sent privately to **{safe_approver}** for approval."
             )
         else:
             bot_info = await context.bot.get_me()
-            bot_user = bot_info.username or "the bot"
+            bot_user = escape_markdown(bot_info.username or "the bot")
             group_notice = (
-                f"📸 **Cleaning Photo Received** (from {submitter_name} for **{c_disp}**, {cleaned_at}).\n"
-                f"⚠️ Could not DM **{approver_name}** directly. **{approver_name}**, please message @{bot_user} "
+                f"📸 **Cleaning Photo Received** (from {safe_submitter} for **{safe_cleaners}**, {cleaned_at}).\n"
+                f"⚠️ Could not DM **{safe_approver}** directly. **{safe_approver}**, please message @{bot_user} "
                 "with /start or review on the dashboard to approve."
             )
         try:
@@ -559,15 +582,15 @@ async def photo_message_handler(update: Update, context: ContextTypes.DEFAULT_TY
     else:
         if approver_dm_sent:
             group_notice = (
-                f"📸 **{c_disp}** submitted cleaning proof at **{cleaned_at}**.\n"
-                f"Sent privately to **{approver_name}** for approval."
+                f"📸 **{safe_cleaners}** submitted cleaning proof at **{cleaned_at}**.\n"
+                f"Sent privately to **{safe_approver}** for approval."
             )
         else:
             bot_info = await context.bot.get_me()
-            bot_user = bot_info.username or "the bot"
+            bot_user = escape_markdown(bot_info.username or "the bot")
             group_notice = (
-                f"📸 **{c_disp}** submitted cleaning proof at **{cleaned_at}**.\n"
-                f"⚠️ Could not DM **{approver_name}** directly. **{approver_name}**, please message @{bot_user} "
+                f"📸 **{safe_cleaners}** submitted cleaning proof at **{cleaned_at}**.\n"
+                f"⚠️ Could not DM **{safe_approver}** directly. **{safe_approver}**, please message @{bot_user} "
                 "with /start or review on the dashboard to approve."
             )
         try:
@@ -585,12 +608,12 @@ async def photo_message_handler(update: Update, context: ContextTypes.DEFAULT_TY
         if approver_dm_sent:
             reply_text = (
                 f"Photo received! One photo is enough for all assigned cleaners. "
-                f"It was sent privately to **{approver_name}** for review."
+                f"It was sent privately to **{safe_approver}** for review."
             )
         else:
             reply_text = (
                 f"Photo received! One photo is enough for all assigned cleaners. "
-                f"Could not DM **{approver_name}** directly, so they were notified in the group to start the bot or use the dashboard."
+                f"Could not DM **{safe_approver}** directly, so they were notified in the group to start the bot or use the dashboard."
             )
         await update.message.reply_text(reply_text, parse_mode=ParseMode.MARKDOWN)
 
@@ -615,7 +638,7 @@ async def friday_check_yes_callback(update: Update, context: ContextTypes.DEFAUL
         return
 
     dorm = await db.get_dorm(dorm_id)
-    topic_id = dorm.get("topic_id") if dorm else None
+    topic_id = dorm.get("topic_id") or None if dorm else None
 
     week_record = await db.get_week(week_start, dorm_id=dorm_id)
     if not week_record:
@@ -687,7 +710,7 @@ async def friday_check_no_callback(update: Update, context: ContextTypes.DEFAULT
         return
 
     dorm = await db.get_dorm(dorm_id)
-    topic_id = dorm.get("topic_id") if dorm else None
+    topic_id = dorm.get("topic_id") or None if dorm else None
 
     week_record = await db.get_week(week_start, dorm_id=dorm_id)
     if not week_record:

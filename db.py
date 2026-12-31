@@ -2713,7 +2713,7 @@ async def submit_photo(week_start: str, file_id: str, user_id: int, dorm_id: Opt
     return ok
 
 def _resubmit_pending_photo_sync(week_start: str, file_id: str, user_id: int, dorm_id: int = 0) -> bool:
-    """Update the pending proof photo when the same submitter re-sends it before review."""
+    """Update the pending proof photo when an assigned cleaner submits an updated photo before review."""
     now_iso = config.get_current_time().isoformat()
     default_gid = getattr(config, "DEFAULT_GROUP_ID", -1002378440774)
     target_id = dorm_id if dorm_id not in (0, None) else default_gid
@@ -2722,15 +2722,16 @@ def _resubmit_pending_photo_sync(week_start: str, file_id: str, user_id: int, do
             UPDATE weeks
             SET photo_file_id = ?,
                 photo_submitted_at = ?,
+                photo_submitted_by = ?,
                 done_reported = 1,
                 done_reported_at = COALESCE(done_reported_at, ?)
             WHERE week_start = ?
               AND (dorm_id = ? OR (dorm_id = 0 AND ? = ?))
               AND final_status = 'pending'
               AND photo_status = 'submitted'
-              AND photo_submitted_by = ?;
+              AND ? IN (cleaner1_id, cleaner2_id, cleaner3_id);
         """, (
-            file_id, now_iso, now_iso, week_start,
+            file_id, now_iso, user_id, now_iso, week_start,
             target_id, target_id, default_gid, user_id
         ))
         conn.commit()

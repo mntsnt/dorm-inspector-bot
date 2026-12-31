@@ -306,11 +306,14 @@ class TestDormInspectorBot(unittest.IsolatedAsyncioTestCase):
         done_update.effective_message.chat.type = "private"
         done_update.effective_message.reply_text = AsyncMock()
         context = MagicMock()
+        context.bot.send_photo = AsyncMock()
+        context.bot.send_message = AsyncMock()
+        context.bot.get_me = AsyncMock(return_value=MagicMock(username="DormTestBot"))
         photo_update = MagicMock()
         photo_update.effective_user.id = 103
         photo_update.effective_user.first_name = "Cleaner B"
         photo_update.effective_chat.type = "private"
-        photo_update.message.photo = [MagicMock(file_id="duplicate-proof")]
+        photo_update.message.photo = [MagicMock(file_id="updated-proof")]
         photo_update.message.caption = None
         photo_update.message.reply_text = AsyncMock()
 
@@ -330,14 +333,16 @@ class TestDormInspectorBot(unittest.IsolatedAsyncioTestCase):
             "no second photo is needed",
             done_update.effective_message.reply_text.call_args.args[0].lower()
         )
+        # If the partner explicitly sends a new photo before approval, it replaces the pending proof and reaches the approver
         self.assertIn(
-            "no second photo is needed",
+            "sent privately",
             photo_update.message.reply_text.call_args.args[0].lower()
         )
-        self.assertEqual(
-            (await db.get_week("2026-11-23", dorm_id=dorm_id))["photo_file_id"],
-            "shared-proof"
-        )
+        context.bot.send_photo.assert_awaited_once()
+        self.assertEqual(context.bot.send_photo.call_args.kwargs.get("photo"), "updated-proof")
+        week_updated = await db.get_week("2026-11-23", dorm_id=dorm_id)
+        self.assertEqual(week_updated["photo_file_id"], "updated-proof")
+        self.assertEqual(week_updated["photo_submitted_by"], 103)
 
     async def test_approval_awards_tiered_early_bonus_once(self):
         """Approved cleaners receive their rating plus the weekday bonus exactly once."""
