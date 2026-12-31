@@ -3907,5 +3907,77 @@ class TestDormInspectorBot(unittest.IsolatedAsyncioTestCase):
         self.assertIsNone(await db.revert_erroneous_auto_approval(dorm_id, "2026-12-28"))
         self.assertEqual(await db.get_tsidat_balance(dorm_id, 1359460823), 34)
 
+    async def test_resend_pending_photo_to_approver_and_media_fallbacks(self):
+        """Pending proof shows Resend button, supports image-doc extensions, and handles BadRequest/Forbidden safely."""
+        from telegram.error import BadRequest, Forbidden
+        from handlers.cleaning import (
+            _extract_image_submission,
+            _send_review_media_to_approver,
+            handle_cleaner_done,
+            resend_approver_callback,
+        )
+
+        await db.init_db()
+        dorm_id = -1007779990
+        await db.create_or_update_dorm(
+            dorm_id=dorm_id,
+            admin_id=801,
+            dorm_name="Resend Test Dorm",
+            start_date="2026-12-28",
+            dorm_code="DORM-RSND-1234",
+        )
+        for uid, name in ((801, "Hassan"), (802, "Mintesnot"), (803, "Dawit"), (804, "Nahom")):
+            await db.add_dorm_member(dorm_id, uid, name, chat_id=uid, is_admin=1 if uid == 801 else 0)
+        await db.set_dorm_pairs(dorm_id, [(801, 802), (803, 804)])
+        await db.get_or_create_week("2026-12-28", 1, 801, 802, [803], dorm_id=dorm_id)
+        await db.submit_photo("2026-12-28", "pending_pic_001", 802, dorm_id=dorm_id)
+
+        # 1. Extension-based image document extraction ignores PDFs and accepts HEIC/JPG
+        heic_msg = MagicMock(photo=[], document=MagicMock(file_id="doc_heic_1", mime_type="application/octet-stream", file_name="room.HEIC"))
+        pdf_msg = MagicMock(photo=[], document=MagicMock(file_id="doc_pdf_1", mime_type="application/pdf", file_name="notes.pdf"))
+        self.assertEqual(_extract_image_submission(heic_msg), ("doc_heic_1", True))
+        self.assertEqual(_extract_image_submission(pdf_msg), (None, False))
+
+        # 2. Clicking /done while photo is pending shows Resend Photo to Dawit button
+        done_upd = MagicMock()
+        done_upd.effective_user.id = 802
+        done_upd.effective_message.chat.type = "private"
+        done_upd.effective_message.reply_text = AsyncMock()
+        with (
+            patch("config.get_current_date", return_value=date(2026, 12, 31)),
+            patch("config.get_current_time", return_value=datetime(2026, 12, 31, 22, 30, tzinfo=config.TIMEZONE)),
+        ):
+            await handle_cleaner_done(done_upd, MagicMock(), 802, dorm_id=dorm_id, week_start="2026-12-28")
+        kb = done_upd.effective_message.reply_text.call_args.kwargs.get("reply_markup")
+        self.assertIsNotNone(kb)
+        callbacks = [b.callback_data for row in kb.inline_keyboard for b in row if b.callback_data]
+        self.assertIn(f"resend_approver_{dorm_id}_2026-12-28", callbacks)
+
+        # 3. Tapping Resend delivers photo privately to Dawit (803), even if styled markup raises BadRequest
+        fake_bot = MagicMock()
+        fake_bot.send_photo = AsyncMock(side_effect=[BadRequest("Button_style_invalid"), MagicMock()])
+        fake_bot.send_document = AsyncMock()
+
+        q_upd = MagicMock()
+        q_upd.callback_query.data = f"resend_approver_{dorm_id}_2026-12-28"
+        q_upd.callback_query.from_user.id = 802
+        q_upd.callback_query.message.photo = None
+        q_upd.callback_query.answer = AsyncMock()
+        q_upd.callback_query.edit_message_text = AsyncMock()
+        ctx = MagicMock()
+        ctx.bot = fake_bot
+        await resend_approver_callback(q_upd, ctx)
+        self.assertEqual(fake_bot.send_photo.await_count, 2)
+        self.assertEqual(fake_bot.send_photo.call_args.kwargs["chat_id"], 803)
+        self.assertIn("resent privately to **Dawit**", q_upd.callback_query.edit_message_text.call_args.kwargs["text"])
+
+        # 4. If Dawit blocked the bot, Resend tells the cleaner clearly & attaches Dashboard link
+        fake_bot.send_photo = AsyncMock(side_effect=Forbidden("Forbidden: bot was blocked by the user"))
+        q_upd.callback_query.edit_message_text.reset_mock()
+        await resend_approver_callback(q_upd, ctx)
+        err_reply = q_upd.callback_query.edit_message_text.call_args.kwargs["text"]
+        self.assertIn("Could not DM **Dawit**", err_reply)
+        self.assertIn("blocked", err_reply.lower())
+
 if __name__ == "__main__":
     unittest.main()

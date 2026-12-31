@@ -304,10 +304,25 @@ async def handle_cleaner_done(
             week_record.get("photo_submitted_by"),
             "Your cleaning partner"
         )
+        approver_id = week_record.get("approver_id") or dorm.get("admin_id")
+        approver_name = members_by_id.get(approver_id, "Approver") if approver_id else "Approver"
+        buttons = []
+        if week_record.get("photo_file_id"):
+            buttons.append([
+                InlineKeyboardButton(
+                    f"📨 Resend Photo to {approver_name}",
+                    callback_data=f"resend_approver_{dorm_id}_{target_week_start}",
+                    style="primary",
+                )
+            ])
+        dash_url = config.get_dorm_dashboard_url(dorm.get("dorm_code"))
+        if dash_url:
+            buttons.append([InlineKeyboardButton("🌐 Open Dashboard", url=dash_url)])
         await msg.reply_text(
             f"{submitter_name} already submitted the shared cleaning photo. "
             "No second photo is needed — the approver will review it, "
-            "or just send a new photo here in DM if you want to replace it."
+            "or just send a new photo here in DM if you want to replace it.",
+            reply_markup=InlineKeyboardMarkup(buttons) if buttons else None,
         )
         return
 
@@ -334,14 +349,36 @@ async def handle_cleaner_done(
 # ---------------------------------------------------------------------------
 # Photo Message Handler
 # ---------------------------------------------------------------------------
+_IMAGE_DOC_EXTENSIONS = (".jpg", ".jpeg", ".png", ".webp", ".heic", ".heif", ".bmp", ".gif")
+
 def _extract_image_submission(message) -> Tuple[Optional[str], bool]:
     """Return (file_id, is_document) for a photo or image-document message."""
     if getattr(message, "photo", None):
         return message.photo[-1].file_id, False
     doc = getattr(message, "document", None)
-    if doc and (getattr(doc, "mime_type", "") or "").lower().startswith("image/"):
-        return doc.file_id, True
+    if doc:
+        mime = (getattr(doc, "mime_type", "") or "").lower()
+        fname = (getattr(doc, "file_name", "") or "").lower()
+        if mime.startswith("image/") or fname.endswith(_IMAGE_DOC_EXTENSIONS):
+            return doc.file_id, True
     return None, False
+
+def _strip_keyboard_styles(reply_markup: Optional[InlineKeyboardMarkup]) -> Optional[InlineKeyboardMarkup]:
+    if not reply_markup:
+        return None
+    rows = []
+    for row in reply_markup.inline_keyboard:
+        new_row = []
+        for btn in row:
+            new_row.append(
+                InlineKeyboardButton(
+                    btn.text,
+                    url=btn.url,
+                    callback_data=btn.callback_data,
+                )
+            )
+        rows.append(new_row)
+    return InlineKeyboardMarkup(rows)
 
 async def _send_review_media_to_approver(
     bot,
@@ -351,54 +388,39 @@ async def _send_review_media_to_approver(
     caption: str,
     reply_markup: InlineKeyboardMarkup,
 ) -> None:
-    """Send submitted cleaning proof privately to the approver."""
-    if is_document:
+    """Send submitted cleaning proof privately to the approver with safe format fallbacks."""
+    methods = ("document", "photo") if is_document else ("photo", "document")
+    plain_markup = _strip_keyboard_styles(reply_markup)
+    attempts = [
+        (methods[0], ParseMode.MARKDOWN, reply_markup),
+        (methods[0], None, reply_markup),
+        (methods[0], None, plain_markup),
+        (methods[1], ParseMode.MARKDOWN, reply_markup),
+        (methods[1], None, plain_markup),
+    ]
+    last_bad: Optional[Exception] = None
+    for idx, (mode, parse_mode, kb) in enumerate(attempts):
+        kwargs: Dict[str, Any] = {
+            "chat_id": approver_id,
+            "caption": caption,
+            "reply_markup": kb,
+        }
+        if parse_mode:
+            kwargs["parse_mode"] = parse_mode
         try:
-            await bot.send_document(
-                chat_id=approver_id,
-                document=file_id,
-                caption=caption,
-                reply_markup=reply_markup,
-                parse_mode=ParseMode.MARKDOWN,
-            )
-        except BadRequest as br:
-            if "parse entities" in str(br).lower():
-                await bot.send_document(
-                    chat_id=approver_id,
-                    document=file_id,
-                    caption=caption,
-                    reply_markup=reply_markup,
-                )
+            if mode == "document":
+                await bot.send_document(document=file_id, **kwargs)
             else:
-                raise
-        return
-    try:
-        await bot.send_photo(
-            chat_id=approver_id,
-            photo=file_id,
-            caption=caption,
-            reply_markup=reply_markup,
-            parse_mode=ParseMode.MARKDOWN,
-        )
-    except BadRequest as br:
-        err_l = str(br).lower()
-        if "document" in err_l or "wrong type" in err_l:
-            await bot.send_document(
-                chat_id=approver_id,
-                document=file_id,
-                caption=caption,
-                reply_markup=reply_markup,
-                parse_mode=ParseMode.MARKDOWN,
-            )
-        elif "parse entities" in err_l:
-            await bot.send_photo(
-                chat_id=approver_id,
-                photo=file_id,
-                caption=caption,
-                reply_markup=reply_markup,
-            )
-        else:
+                await bot.send_photo(photo=file_id, **kwargs)
+            return
+        except BadRequest as br:
+            last_bad = br
+            err_l = str(br).lower()
+            if any(tok in err_l for tok in ("document", "wrong type", "photo", "parse entities", "style", "button", "markup")):
+                continue
             raise
+    if last_bad:
+        raise last_bad
 
 async def photo_message_handler(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     """Handle photos submitted by cleaners in private chat or in the dorm group/topic."""
@@ -541,6 +563,7 @@ async def photo_message_handler(update: Update, context: ContextTypes.DEFAULT_TY
 
     # Send photo with Approve / Reject buttons ONLY in private DM to the assigned Approver
     approver_dm_sent = False
+    dm_err_reason = ""
     if approver_id:
         approver_caption = (
             f"Photo submitted by **{safe_submitter}** for **{safe_cleaners}** ({safe_dorm}).\n"
@@ -558,6 +581,7 @@ async def photo_message_handler(update: Update, context: ContextTypes.DEFAULT_TY
             )
             approver_dm_sent = True
         except TelegramError as te:
+            dm_err_reason = str(te)
             logger.warning("Could not send review photo to approver %s: %s", approver_id, te)
 
     # Notify group with status text ONLY (never expose photo or Approve/Reject buttons in group before approval)
@@ -605,17 +629,21 @@ async def photo_message_handler(update: Update, context: ContextTypes.DEFAULT_TY
 
     # Confirm to cleaner in DM if triggered in DM
     if not is_group:
+        dash_url = config.get_dorm_dashboard_url(dorm.get("dorm_code"))
+        dash_markup = InlineKeyboardMarkup([[InlineKeyboardButton("🌐 Open Dashboard", url=dash_url)]]) if dash_url else None
         if approver_dm_sent:
             reply_text = (
                 f"Photo received! One photo is enough for all assigned cleaners. "
                 f"It was sent privately to **{safe_approver}** for review."
             )
+            await update.message.reply_text(reply_text, parse_mode=ParseMode.MARKDOWN)
         else:
+            err_hint = f" ({escape_markdown(dm_err_reason)})" if dm_err_reason else ""
             reply_text = (
-                f"Photo received! One photo is enough for all assigned cleaners. "
-                f"Could not DM **{safe_approver}** directly, so they were notified in the group to start the bot or use the dashboard."
+                f"Photo saved, but I could not DM **{safe_approver}**{err_hint}.\n\n"
+                f"Ask **{safe_approver}** to open the bot in DM and send `/start`, or approve directly on the website dashboard."
             )
-        await update.message.reply_text(reply_text, parse_mode=ParseMode.MARKDOWN)
+            await update.message.reply_text(reply_text, reply_markup=dash_markup, parse_mode=ParseMode.MARKDOWN)
 
 # ---------------------------------------------------------------------------
 # Friday Check Callbacks (Cleaners answering Yes / No)
@@ -742,10 +770,118 @@ async def friday_check_no_callback(update: Update, context: ContextTypes.DEFAULT
     except Exception as e:
         logger.warning("Could not send group message for Friday check: %s", e)
 
+async def resend_approver_callback(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    """Resend an already-submitted pending cleaning photo directly to the assigned approver DM."""
+    query = update.callback_query
+    if not query or not query.data:
+        return
+    user = query.from_user
+    if not user:
+        return
+
+    parts = query.data.split("_")
+    # callback_data format: resend_approver_{dorm_id}_{week_start}
+    if len(parts) < 4:
+        await query.answer("Invalid resend reference.", show_alert=True)
+        return
+    try:
+        dorm_id = int(parts[2])
+    except ValueError:
+        await query.answer("Invalid dorm reference.", show_alert=True)
+        return
+    week_start = parts[3]
+
+    dorm = await db.get_dorm(dorm_id)
+    member = await db.get_dorm_member(dorm_id, user.id)
+    if not dorm or (not member and user.id != dorm.get("admin_id")):
+        await query.answer("You are not a member of this dorm.", show_alert=True)
+        return
+
+    week_record = await db.get_week(week_start, dorm_id=dorm_id)
+    if not week_record or week_record.get("final_status") != "pending" or week_record.get("photo_status") != "submitted":
+        await query.answer("No pending photo awaiting review for this week.", show_alert=True)
+        return
+
+    cleaner_ids = [
+        cid for cid in (
+            week_record.get("cleaner1_id"),
+            week_record.get("cleaner2_id", 0),
+            week_record.get("cleaner3_id", 0),
+        ) if cid
+    ]
+    is_admin = user.id == dorm.get("admin_id") or (member and member.get("is_admin") == 1)
+    if user.id not in cleaner_ids and not is_admin:
+        await query.answer("Only this week's cleaners or dorm admin can resend.", show_alert=True)
+        return
+
+    photo_file_id = week_record.get("photo_file_id")
+    if not photo_file_id:
+        await query.answer("No photo found on record. Please send a photo in DM.", show_alert=True)
+        return
+
+    approver_id = week_record.get("approver_id") or dorm.get("admin_id")
+    if not approver_id:
+        await query.answer("No approver is assigned for this week yet.", show_alert=True)
+        return
+
+    try:
+        await query.answer()
+    except Exception:
+        pass
+
+    members = await db.get_dorm_members(dorm_id)
+    members_by_id = {m["user_id"]: m["name"] for m in members}
+    submitter_name = members_by_id.get(week_record.get("photo_submitted_by"), "Cleaner")
+    cleaner_names = [members_by_id.get(cid, f"ID {cid}") for cid in cleaner_ids]
+    c_disp = " & ".join(cleaner_names) if len(cleaner_names) <= 2 else f"{', '.join(cleaner_names[:-1])} & {cleaner_names[-1]}"
+    approver_name = members_by_id.get(approver_id, f"ID {approver_id}")
+    cleaned_at = config.format_local_datetime(
+        week_record.get("done_reported_at") or week_record.get("photo_submitted_at")
+    )
+
+    approver_caption = (
+        f"Photo submitted by **{escape_markdown(submitter_name)}** for **{escape_markdown(c_disp)}** "
+        f"({escape_markdown(dorm.get('dorm_name') or 'Dorm')}).\n"
+        f"Cleaned at **{cleaned_at or 'time not recorded'}**.\n"
+        "One approved photo completes duty for the assigned cleaners. Please approve or reject:"
+    )
+    approver_keyboard = InlineKeyboardMarkup([
+        [
+            InlineKeyboardButton("⭐ Approve", callback_data=f"approve_{dorm_id}_{week_start}", style="success"),
+            InlineKeyboardButton("❌ Reject", callback_data=f"reject_{dorm_id}_{week_start}", style="danger"),
+        ]
+    ])
+
+    try:
+        await _send_review_media_to_approver(
+            context.bot,
+            approver_id=approver_id,
+            file_id=photo_file_id,
+            is_document=False,
+            caption=approver_caption,
+            reply_markup=approver_keyboard,
+        )
+        await _safe_edit_message(
+            query,
+            f"✅ Cleaning photo resent privately to **{escape_markdown(approver_name)}** for review!"
+        )
+    except TelegramError as te:
+        logger.warning("Could not resend review photo to approver %s: %s", approver_id, te)
+        dash_url = config.get_dorm_dashboard_url(dorm.get("dorm_code"))
+        dash_kb = InlineKeyboardMarkup([[InlineKeyboardButton("🌐 Open Dashboard", url=dash_url)]]) if dash_url else None
+        await _safe_edit_message(
+            query,
+            f"⚠️ Could not DM **{escape_markdown(approver_name)}** (`{escape_markdown(str(te))}`).\n\n"
+            f"Ask **{escape_markdown(approver_name)}** to open the bot in DM and send `/start`, or review and approve on the website dashboard.",
+            reply_markup=dash_kb,
+        )
+
+
 def register_cleaning_handlers(application: Application) -> None:
     """Attach cleaning duty and photo submission handlers."""
     application.add_handler(CommandHandler("done", done_command))
     application.add_handler(CommandHandler("submit", done_command))
     application.add_handler(CommandHandler("clean", done_command))
     application.add_handler(CallbackQueryHandler(cleaned_button_callback, pattern=r"^cleaned_"))
-    application.add_handler(MessageHandler(filters.PHOTO | filters.Document.IMAGE, photo_message_handler))
+    application.add_handler(CallbackQueryHandler(resend_approver_callback, pattern=r"^resend_approver_"))
+    application.add_handler(MessageHandler(filters.PHOTO | filters.Document.ALL, photo_message_handler))
