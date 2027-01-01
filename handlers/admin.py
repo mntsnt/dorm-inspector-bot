@@ -9,6 +9,7 @@ from typing import Any, Dict, List, Optional, Tuple
 
 from telegram import InlineKeyboardButton, InlineKeyboardMarkup, Update
 from telegram.constants import ParseMode
+from telegram.error import BadRequest
 from telegram.ext import Application, CallbackQueryHandler, CommandHandler, ContextTypes
 
 import config
@@ -802,8 +803,263 @@ async def close_invite_callback(update: Update, context: ContextTypes.DEFAULT_TY
     )
 
 
+async def _resolve_admin_target_dorm(user_id: int, chat) -> Optional[int]:
+    """Resolve the dorm ID managed by this admin in the current group or DM."""
+    if chat.type in ("group", "supergroup"):
+        return chat.id
+    user_dorms = await db.get_user_dorms(user_id)
+    admin_dorms = [d for d in user_dorms if d.get("user_is_admin") == 1 or d.get("admin_id") == user_id]
+    if admin_dorms:
+        return admin_dorms[0]["dorm_id"]
+    if user_id == getattr(config, "ADMIN_ID", 0):
+        return getattr(config, "GROUP_ID", 0) or getattr(config, "DEFAULT_GROUP_ID", -1002378440774)
+    return None
+
+
+async def build_dorm_settings_panel(
+    dorm_id: int,
+    bot_username: str = "DormInspectorBot",
+) -> Tuple[str, InlineKeyboardMarkup]:
+    """Build the unified Settings text and interactive inline keyboard for a dorm."""
+    dorm = await db.get_dorm(dorm_id)
+    members = await db.get_dorm_members(dorm_id)
+    connected_count, total_count, _, _ = await db.get_connection_status(dorm_id)
+    late_open = await db.is_dorm_late_join_open(dorm_id)
+
+    team_size = max(1, min(3, int((dorm or {}).get("cleaners_per_week") or 2)))
+    interval = max(1, min(4, int((dorm or {}).get("cycle_interval_weeks") or 1)))
+    fine = int((dorm or {}).get("fine_amount") if (dorm or {}).get("fine_amount") is not None else 100)
+    interval_label = "Every week" if interval == 1 else f"Every {interval} weeks"
+    fine_share = f"{fine} ETB" if team_size == 1 else f"{fine} ETB total ({fine // team_size} ETB each)"
+
+    ai_status = "Not configured (`/set_ai_key <key>`)"
+    try:
+        from services.ai_service import get_dorm_ai_model_info
+        ai_info = await get_dorm_ai_model_info(dorm_id)
+        if ai_info.get("configured"):
+            ai_status = f"{ai_info.get('provider_label', 'Active')} (`{ai_info.get('model', '')}`)"
+    except Exception:
+        pass
+
+    invite_status = "Open (24h window)" if late_open else "Closed"
+    status_label = (dorm or {}).get("status", "active").title()
+    text = (
+        f"⚙️ **Settings — {(dorm or {}).get('dorm_name', 'Dorm')}** ({status_label})\n\n"
+        f"• **Interval:** {interval_label}\n"
+        f"• **Cleaners per Cycle:** {team_size} member{'s' if team_size > 1 else ''}\n"
+        f"• **Fine Amount:** {fine_share}\n"
+        f"• **Roommates:** {total_count} registered ({connected_count} connected in DM)\n"
+        f"• **New Roommate Invites:** {invite_status}\n"
+        f"• **AI Assistant:** {ai_status}\n\n"
+        "Tap any option below to update live (existing history, tokens, and fines are preserved):"
+    )
+
+    rows = [
+        [
+            InlineKeyboardButton(f"{'✅ ' if interval == 1 else ''}1 Wk", callback_data=f"adm_cfg_int_{dorm_id}_1", style="primary" if interval == 1 else None),
+            InlineKeyboardButton(f"{'✅ ' if interval == 2 else ''}2 Wks", callback_data=f"adm_cfg_int_{dorm_id}_2", style="primary" if interval == 2 else None),
+            InlineKeyboardButton(f"{'✅ ' if interval == 3 else ''}3 Wks", callback_data=f"adm_cfg_int_{dorm_id}_3", style="primary" if interval == 3 else None),
+            InlineKeyboardButton(f"{'✅ ' if interval == 4 else ''}4 Wks", callback_data=f"adm_cfg_int_{dorm_id}_4", style="primary" if interval == 4 else None),
+        ],
+        [
+            InlineKeyboardButton(f"{'✅ ' if team_size == 1 else ''}👤 1 Cleaner", callback_data=f"adm_cfg_team_{dorm_id}_1", style="primary" if team_size == 1 else None),
+            InlineKeyboardButton(f"{'✅ ' if team_size == 2 else ''}👥 2 Cleaners", callback_data=f"adm_cfg_team_{dorm_id}_2", style="primary" if team_size == 2 else None),
+            InlineKeyboardButton(f"{'✅ ' if team_size == 3 else ''}👥+ 3 Cleaners", callback_data=f"adm_cfg_team_{dorm_id}_3", style="primary" if team_size == 3 else None),
+        ],
+        [
+            InlineKeyboardButton(f"{'✅ ' if fine == 0 else ''}0 ETB", callback_data=f"adm_cfg_fine_{dorm_id}_0", style="primary" if fine == 0 else None),
+            InlineKeyboardButton(f"{'✅ ' if fine == 50 else ''}50 ETB", callback_data=f"adm_cfg_fine_{dorm_id}_50", style="primary" if fine == 50 else None),
+            InlineKeyboardButton(f"{'✅ ' if fine == 100 else ''}100 ETB", callback_data=f"adm_cfg_fine_{dorm_id}_100", style="primary" if fine == 100 else None),
+            InlineKeyboardButton(f"{'✅ ' if fine == 200 else ''}200 ETB", callback_data=f"adm_cfg_fine_{dorm_id}_200", style="primary" if fine == 200 else None),
+        ],
+        [
+            InlineKeyboardButton(
+                "🔒 Close Invite" if late_open else "➕ Open Invite (24h)",
+                callback_data=f"adm_cfg_inv_{dorm_id}_{'close' if late_open else 'open'}",
+                style="danger" if late_open else "success",
+            ),
+            InlineKeyboardButton("👥 Roster & Rotation", callback_data=f"adm_cfg_roster_{dorm_id}"),
+        ],
+    ]
+    if late_open or (dorm and dorm.get("status") == "setup"):
+        join_url = f"https://t.me/{bot_username}?start=join_{abs(dorm_id)}"
+        rows.append([InlineKeyboardButton("➕ Tap to Join Dorm", url=join_url, style="primary")])
+
+    return text, InlineKeyboardMarkup(rows)
+
+
+async def _edit_panel_safe(query, text: str, reply_markup: InlineKeyboardMarkup) -> None:
+    """Update a settings message safely, falling back to plain buttons if styling fails."""
+    try:
+        await query.edit_message_text(text, reply_markup=reply_markup, parse_mode=ParseMode.MARKDOWN)
+        return
+    except BadRequest as br:
+        err_l = str(br).lower()
+        if "message is not modified" in err_l:
+            return
+        if any(tok in err_l for tok in ("style", "button", "markup", "parse entities")):
+            plain_kb = InlineKeyboardMarkup([
+                [InlineKeyboardButton(b.text, url=b.url, callback_data=b.callback_data) for b in row]
+                for row in reply_markup.inline_keyboard
+            ])
+            try:
+                await query.edit_message_text(text, reply_markup=plain_kb)
+            except BadRequest:
+                pass
+
+
+async def settings_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    """Unified dorm admin /settings panel to configure interval, team size, fines, and invites."""
+    user = update.effective_user
+    chat = update.effective_chat
+    msg = update.effective_message
+    if not user or not chat or not msg:
+        return
+
+    target_dorm_id = await _resolve_admin_target_dorm(user.id, chat)
+    if not target_dorm_id:
+        await msg.reply_text("Run `/settings` inside your dorm group or from the dorm admin DM.", parse_mode=ParseMode.MARKDOWN)
+        return
+
+    dorm = await db.get_dorm(target_dorm_id)
+    if not dorm or not _is_dorm_admin(user.id, dorm, target_dorm_id):
+        await msg.reply_text("Only the dorm admin can manage dorm settings.")
+        return
+
+    try:
+        bot_info = await context.bot.get_me()
+        bot_username = bot_info.username or "DormInspectorBot"
+    except Exception:
+        bot_username = getattr(config, "BOT_USERNAME", None) or "DormInspectorBot"
+
+    text, kb = await build_dorm_settings_panel(target_dorm_id, bot_username=bot_username)
+    await msg.reply_text(text, reply_markup=kb, parse_mode=ParseMode.MARKDOWN)
+
+
+async def admin_settings_callback(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    """Handle interactive /settings panel buttons (adm_cfg_<action>_<dorm_id>[_<val>])."""
+    query = update.callback_query
+    if not query or not query.data:
+        return
+    parts = query.data.split("_")
+    # adm_cfg_<action>_<dorm_id>[_<val>]
+    if len(parts) < 4:
+        await query.answer("Invalid settings action.", show_alert=True)
+        return
+
+    action = parts[2]
+    try:
+        dorm_id = int(parts[3])
+    except ValueError:
+        await query.answer("Invalid dorm ID.", show_alert=True)
+        return
+
+    dorm = await db.get_dorm(dorm_id)
+    if not dorm or not _is_dorm_admin(query.from_user.id, dorm, dorm_id):
+        await query.answer("Only the dorm admin can change these settings.", show_alert=True)
+        return
+
+    try:
+        bot_info = await context.bot.get_me()
+        bot_username = bot_info.username or "DormInspectorBot"
+    except Exception:
+        bot_username = getattr(config, "BOT_USERNAME", None) or "DormInspectorBot"
+
+    val = parts[4] if len(parts) > 4 else ""
+    toast = ""
+
+    if action == "open":
+        try:
+            await query.answer()
+        except Exception:
+            pass
+        text, kb = await build_dorm_settings_panel(dorm_id, bot_username=bot_username)
+        await _edit_panel_safe(query, text, kb)
+        return
+
+    if action == "int":
+        try:
+            new_interval = int(val)
+        except ValueError:
+            await query.answer("Invalid interval.", show_alert=True)
+            return
+        if new_interval not in (1, 2, 3, 4):
+            await query.answer("Interval must be 1 to 4 weeks.", show_alert=True)
+            return
+        _, note = await _apply_dorm_interval_change(dorm, new_interval)
+        toast = note.replace("**", "").splitlines()[0]
+
+    elif action == "team":
+        try:
+            new_team = int(val)
+        except ValueError:
+            await query.answer("Invalid cleaner count.", show_alert=True)
+            return
+        if new_team not in (1, 2, 3):
+            await query.answer("Cleaners per cycle must be 1, 2, or 3.", show_alert=True)
+            return
+        await db.update_dorm_settings(dorm_id, cleaners_per_week=new_team)
+        await db.auto_generate_dorm_pairs(dorm_id)
+        toast = f"Updated to {new_team} cleaner{'s' if new_team > 1 else ''} per cycle; rotation refreshed."
+
+    elif action == "fine":
+        try:
+            new_fine = int(val)
+        except ValueError:
+            await query.answer("Invalid fine amount.", show_alert=True)
+            return
+        await db.update_dorm_settings(dorm_id, fine_amount=new_fine)
+        toast = f"Fine updated to {new_fine} ETB total."
+
+    elif action == "inv":
+        if val == "open":
+            await db.open_dorm_late_join(dorm_id, hours=24)
+            toast = "Invite link opened for 24 hours!"
+        else:
+            await db.close_dorm_late_join(dorm_id)
+            toast = "Invite registration closed."
+
+    elif action == "roster":
+        members = await db.get_dorm_members(dorm_id)
+        members_by_id = {m["user_id"]: m["name"] for m in members}
+        pairs = await db.get_dorm_pairs(dorm_id)
+        interval = max(1, min(4, int(dorm.get("cycle_interval_weeks") or 1)))
+        tuple_pairs = [(p["cleaner1_id"], p.get("cleaner2_id", 0), p.get("cleaner3_id", 0)) for p in pairs]
+        pair_lines = _format_pairs_summary(tuple_pairs, members_by_id, interval_weeks=interval) or "• Not paired yet"
+        roster_lines = [
+            f"• **{m['name']}**{' (Admin)' if m.get('is_admin') else ''}"
+            for m in members
+        ]
+        roster_text = (
+            f"👥 **Roster & Rotation — {dorm['dorm_name']}**\n\n"
+            f"**Members ({len(members)}):**\n" + ("\n".join(roster_lines) or "• None") + "\n\n"
+            f"**Rotation Queue:**\n{pair_lines}\n\n"
+            "💡 To add someone instantly in the group, reply to their message with `/addmember`, or use Open Invite in Settings."
+        )
+        back_kb = InlineKeyboardMarkup([[InlineKeyboardButton("« Back to Settings", callback_data=f"adm_cfg_open_{dorm_id}")]])
+        try:
+            await query.answer()
+        except Exception:
+            pass
+        await _edit_panel_safe(query, roster_text, back_kb)
+        return
+
+    else:
+        await query.answer("Unknown settings action.", show_alert=True)
+        return
+
+    try:
+        await query.answer(toast, show_alert=False)
+    except Exception:
+        pass
+    text, kb = await build_dorm_settings_panel(dorm_id, bot_username=bot_username)
+    await _edit_panel_safe(query, text, kb)
+
+
 def register_admin_handlers(application: Application) -> None:
     """Attach admin command handlers."""
+    application.add_handler(CommandHandler("settings", settings_command))
+    application.add_handler(CallbackQueryHandler(admin_settings_callback, pattern=r"^adm_cfg_"))
     application.add_handler(CommandHandler("markpaid", markpaid_command))
     application.add_handler(CommandHandler("paid", markpaid_command))
     application.add_handler(CommandHandler("pay", markpaid_command))

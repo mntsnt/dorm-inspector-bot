@@ -168,10 +168,16 @@ async def setup_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -> N
     if existing_dorm and (existing_dorm.get("status") == "active" or has_history):
         if existing_dorm.get("status") != "active":
             await db.update_dorm_status(dorm_id, "active")
+        kb = None
+        if user.id == existing_dorm.get("admin_id") or user.id == getattr(config, "ADMIN_ID", 0):
+            kb = InlineKeyboardMarkup([
+                [InlineKeyboardButton("⚙️ Open Dorm Settings", callback_data=f"adm_cfg_open_{dorm_id}", style="primary")]
+            ])
         await msg.reply_text(
             f"**{existing_dorm['dorm_name']}** is already set up and active!\n\n"
-            "Use /status to view duty, or /schedule to see upcoming pairs.\n"
-            "To reset, the admin can send `/resetdorm`.",
+            "Use `/settings` (or tap below) to change cleaning interval, cleaners per cycle, fines, or invite new roommates.\n"
+            "Use /status to view duty, /schedule to see upcoming turns, or `/resetdorm` to reset.",
+            reply_markup=kb,
             parse_mode=ParseMode.MARKDOWN
         )
         return

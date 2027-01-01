@@ -189,6 +189,7 @@ async def post_init(application: Application) -> None:
             BotCommand("swap", "Request a one-week chore swap"),
             BotCommand("inspector", "Ask The Inspector AI any question"),
             BotCommand("setup", "Setup or reconfigure this dorm (Admin)"),
+            BotCommand("settings", "Change interval, team size, fines, or invites (Admin)"),
             BotCommand("setapprover", "Assign this week's approver (Admin)"),
             BotCommand("setinterval", "Set cleaning interval (every 1-4 weeks, Admin)"),
             BotCommand("invite", "Invite/add a new roommate after launch (Admin)"),
@@ -205,6 +206,7 @@ async def post_init(application: Application) -> None:
             BotCommand("approve", "Approve cleaning duty & award tokens (Approver/Admin)"),
             BotCommand("fines", "View your unpaid fines"),
             BotCommand("done", "Submit photo proof (cleaners only)"),
+            BotCommand("settings", "Change dorm interval, team size, fines, or invites (Admin)"),
             BotCommand("help", "View commands and guide"),
         ]
         await application.bot.set_my_commands(private_commands, scope=BotCommandScopeAllPrivateChats())

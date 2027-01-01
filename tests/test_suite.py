@@ -4285,5 +4285,87 @@ class TestDormInspectorBot(unittest.IsolatedAsyncioTestCase):
         fines = await db.get_unpaid_fines_summary(dorm_id)
         self.assertEqual(sum(f["total_unpaid"] for f in fines), 100)
 
+    async def test_unified_admin_settings_command_and_callbacks(self):
+        """Admin /settings renders a unified menu and updates interval, team size, fines, and invites live."""
+        from handlers import admin, setup
+
+        await db.init_db()
+        dorm_id = -1007788005
+        await db.create_or_update_dorm(
+            dorm_id=dorm_id,
+            admin_id=1501,
+            dorm_name="Unified Settings Dorm",
+            start_date="2026-12-28",
+            fine_amount=100,
+            cleaners_per_week=2,
+            status="active",
+        )
+        for uid, name in ((1501, "Kaleb"), (1502, "Selam"), (1503, "Hana")):
+            await db.add_dorm_member(dorm_id, uid, name, chat_id=uid, is_admin=1 if uid == 1501 else 0)
+        await db.set_dorm_pairs(dorm_id, [(1501, 1502, 1503)])
+        await db.get_or_create_week("2026-12-28", 1, 1501, 1502, [1503], dorm_id=dorm_id)
+
+        # 1. Non-admin blocked from /settings
+        non_adm_upd = MagicMock()
+        non_adm_upd.effective_user.id = 1502
+        non_adm_upd.effective_chat.id = dorm_id
+        non_adm_upd.effective_chat.type = "supergroup"
+        non_adm_upd.effective_message.reply_text = AsyncMock()
+        ctx = MagicMock()
+        ctx.bot.get_me = AsyncMock(return_value=MagicMock(username="DormTestBot"))
+        await admin.settings_command(non_adm_upd, ctx)
+        self.assertIn("Only the dorm admin", non_adm_upd.effective_message.reply_text.call_args[0][0])
+
+        # 2. Admin /settings shows panel with interval, team size, fine, and invite buttons
+        adm_upd = MagicMock()
+        adm_upd.effective_user.id = 1501
+        adm_upd.effective_chat.id = dorm_id
+        adm_upd.effective_chat.type = "supergroup"
+        adm_upd.effective_message.reply_text = AsyncMock()
+        await admin.settings_command(adm_upd, ctx)
+        kb = adm_upd.effective_message.reply_text.call_args.kwargs["reply_markup"]
+        cbs = [b.callback_data for row in kb.inline_keyboard for b in row if b.callback_data]
+        self.assertIn(f"adm_cfg_int_{dorm_id}_2", cbs)
+        self.assertIn(f"adm_cfg_team_{dorm_id}_1", cbs)
+        self.assertIn(f"adm_cfg_fine_{dorm_id}_50", cbs)
+        self.assertIn(f"adm_cfg_inv_{dorm_id}_open", cbs)
+
+        # 3. Tap interval -> 2 wks, team -> 1 cleaner, fine -> 50 ETB, invite -> open
+        for data in (
+            f"adm_cfg_int_{dorm_id}_2",
+            f"adm_cfg_team_{dorm_id}_1",
+            f"adm_cfg_fine_{dorm_id}_50",
+            f"adm_cfg_inv_{dorm_id}_open",
+        ):
+            q_upd = MagicMock()
+            q_upd.callback_query.data = data
+            q_upd.callback_query.from_user.id = 1501
+            q_upd.callback_query.answer = AsyncMock()
+            q_upd.callback_query.edit_message_text = AsyncMock()
+            await admin.admin_settings_callback(q_upd, ctx)
+
+        updated = await db.get_dorm(dorm_id)
+        self.assertEqual(updated["cycle_interval_weeks"], 2)
+        self.assertEqual(updated["cleaners_per_week"], 1)
+        self.assertEqual(updated["fine_amount"], 50)
+        self.assertTrue(await db.is_dorm_late_join_open(dorm_id))
+        pairs = await db.get_dorm_pairs(dorm_id)
+        self.assertEqual(len(pairs), 3)
+        # Historical week record untouched
+        wk1 = await db.get_week("2026-12-28", dorm_id=dorm_id)
+        self.assertEqual((wk1["cleaner1_id"], wk1["cleaner2_id"]), (1501, 1502))
+
+        # 4. /setup on active dorm gives admin direct Settings button
+        setup_upd = MagicMock()
+        setup_upd.effective_user.id = 1501
+        setup_upd.effective_user.first_name = "Kaleb"
+        setup_upd.effective_chat.id = dorm_id
+        setup_upd.effective_chat.type = "supergroup"
+        setup_upd.effective_message.message_thread_id = None
+        setup_upd.effective_message.reply_text = AsyncMock()
+        await setup.setup_command(setup_upd, ctx)
+        setup_kb = setup_upd.effective_message.reply_text.call_args.kwargs["reply_markup"]
+        self.assertEqual(setup_kb.inline_keyboard[0][0].callback_data, f"adm_cfg_open_{dorm_id}")
+
 if __name__ == "__main__":
     unittest.main()
