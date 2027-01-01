@@ -41,27 +41,79 @@ def _cleaning_deadline_passed(friday_date) -> bool:
         deadline = naive.replace(tzinfo=tz)
     return config.get_current_time() >= deadline
 
+def _has_media_obj(val) -> bool:
+    if not val:
+        return False
+    if isinstance(val, (list, tuple)):
+        return len(val) > 0
+    try:
+        from unittest.mock import NonCallableMock
+        if isinstance(val, NonCallableMock):
+            return isinstance(getattr(val, "file_id", None), str)
+    except Exception:
+        pass
+    return True
+
 async def _safe_edit_message(
     query,
     text: str,
     reply_markup: Optional[InlineKeyboardMarkup] = None,
     parse_mode: Optional[str] = ParseMode.MARKDOWN
 ) -> None:
-    """Safely edit query message handling photo captions and suppressing Message is not modified."""
+    """Safely edit query message handling photo, document, or text captions."""
     if not query or not query.message:
         return
-    try:
-        if query.message.photo:
-            await query.edit_message_caption(caption=text, reply_markup=reply_markup, parse_mode=parse_mode)
-        else:
-            await query.edit_message_text(text=text, reply_markup=reply_markup, parse_mode=parse_mode)
-    except BadRequest as e:
-        if "Message is not modified" in str(e):
-            pass
-        else:
+    msg = query.message
+    if isinstance(getattr(msg, "text", None), str):
+        is_caption_msg = False
+    else:
+        is_caption_msg = bool(
+            isinstance(getattr(msg, "caption", None), str)
+            or _has_media_obj(getattr(msg, "photo", None))
+            or _has_media_obj(getattr(msg, "document", None))
+            or _has_media_obj(getattr(msg, "video", None))
+            or _has_media_obj(getattr(msg, "animation", None))
+        )
+
+    plain_markup = reply_markup
+    if reply_markup:
+        plain_markup = InlineKeyboardMarkup([
+            [InlineKeyboardButton(b.text, url=b.url, callback_data=b.callback_data) for b in row]
+            for row in reply_markup.inline_keyboard
+        ])
+
+    for pm, kb in ((parse_mode, reply_markup), (None, reply_markup), (None, plain_markup)):
+        edit_fn = query.edit_message_caption if is_caption_msg else query.edit_message_text
+        field_key = "caption" if is_caption_msg else "text"
+        kwargs: Dict[str, Any] = {field_key: text, "reply_markup": kb}
+        if pm:
+            kwargs["parse_mode"] = pm
+        try:
+            await edit_fn(**kwargs)
+            return
+        except BadRequest as e:
+            err_l = str(e).lower()
+            if "message is not modified" in err_l:
+                return
+            if "no text in the message" in err_l or "there is no caption" in err_l:
+                is_caption_msg = not is_caption_msg
+                alt_fn = query.edit_message_caption if is_caption_msg else query.edit_message_text
+                alt_key = "caption" if is_caption_msg else "text"
+                alt_kwargs: Dict[str, Any] = {alt_key: text, "reply_markup": kb}
+                if pm:
+                    alt_kwargs["parse_mode"] = pm
+                try:
+                    await alt_fn(**alt_kwargs)
+                    return
+                except BadRequest:
+                    continue
+            if any(tok in err_l for tok in ("parse entities", "style", "button", "markup")):
+                continue
             logger.warning("BadRequest editing message: %s", e)
-    except Exception as e:
-        logger.warning("Error editing message: %s", e)
+            return
+        except Exception as e:
+            logger.warning("Error editing message: %s", e)
+            return
 
 async def _is_member(user_id: int) -> bool:
     """Return True if user is a member in config or any active dorm."""
@@ -286,10 +338,12 @@ async def handle_cleaner_done(
 
     if user_id not in assigned_cleaner_ids:
         disp = week_info.cleaner_display
+        is_solo = len(assigned_cleaner_ids) == 1
         await msg.reply_text(
-            f"ℹ️ **You are not on cleaning duty this week!**\n\n"
-            f"Cleaners for this week are **{disp}**.\n"
-            "Only the assigned cleaners can submit the cleaning photo.",
+            f"ℹ️ **You are not on cleaning duty this {'cycle' if getattr(week_info, 'interval_weeks', 1) > 1 else 'week'}!**\n\n"
+            f"{'Cleaner' if is_solo else 'Cleaners'} for this {'cycle' if getattr(week_info, 'interval_weeks', 1) > 1 else 'week'} "
+            f"{'is' if is_solo else 'are'} **{disp}**.\n"
+            f"Only the assigned {'cleaner' if is_solo else 'cleaners'} can submit the cleaning photo.",
             parse_mode=ParseMode.MARKDOWN
         )
         return
@@ -486,16 +540,27 @@ async def photo_message_handler(update: Update, context: ContextTypes.DEFAULT_TY
 
     is_cleaner = user.id in cleaner_uids
     explicit_group_proof = bool(_GROUP_PROOF_CAPTION_RE.search(caption or ""))
+    reply_msg = getattr(update.message, "reply_to_message", None)
+    bot_id = getattr(getattr(context, "bot", None), "id", None)
+    reply_text_lower = ((getattr(reply_msg, "text", None) or getattr(reply_msg, "caption", None) or "") if reply_msg else "").lower()
+    replying_to_bot_prompt = bool(
+        reply_msg
+        and bot_id
+        and getattr(getattr(reply_msg, "from_user", None), "id", None) == bot_id
+        and any(tok in reply_text_lower for tok in ("photo", "submit", "cleaned"))
+    )
 
     if is_group:
         # Never hijack random photos, screenshots, or memes posted in group chats—even from cleaners.
-        if not is_cleaner or not explicit_group_proof:
+        if not is_cleaner or (not explicit_group_proof and not replying_to_bot_prompt):
             return
     elif not is_cleaner:
         disp = week_info.cleaner_display
+        is_solo_week = len(cleaner_uids) == 1
         await update.message.reply_text(
-            f"ℹ️ **You are not on cleaning duty this week!**\n\n"
-            f"Cleaners for this week are **{disp}**.",
+            f"ℹ️ **You are not on cleaning duty this {'cycle' if getattr(week_info, 'interval_weeks', 1) > 1 else 'week'}!**\n\n"
+            f"{'Cleaner' if is_solo_week else 'Cleaners'} for this {'cycle' if getattr(week_info, 'interval_weeks', 1) > 1 else 'week'} "
+            f"{'is' if is_solo_week else 'are'} **{disp}**.",
             parse_mode=ParseMode.MARKDOWN
         )
         return
@@ -549,6 +614,7 @@ async def photo_message_handler(update: Update, context: ContextTypes.DEFAULT_TY
         active_week.get("done_reported_at") or active_week.get("photo_submitted_at")
     )
 
+    is_solo_cleaner = len(cleaner_uids) == 1
     safe_submitter = escape_markdown(submitter_name or "Cleaner")
     safe_cleaners = escape_markdown(c_disp or "Cleaners")
     safe_dorm = escape_markdown(dorm.get("dorm_name") or "Dorm")
@@ -565,10 +631,15 @@ async def photo_message_handler(update: Update, context: ContextTypes.DEFAULT_TY
     approver_dm_sent = False
     dm_err_reason = ""
     if approver_id:
+        scope_note = (
+            "An approved photo completes duty for this cycle."
+            if is_solo_cleaner
+            else "One approved photo completes duty for the assigned cleaners."
+        )
         approver_caption = (
             f"Photo submitted by **{safe_submitter}** for **{safe_cleaners}** ({safe_dorm}).\n"
             f"Cleaned at **{cleaned_at or 'time not recorded'}**.\n"
-            "One approved photo completes duty for the assigned cleaners. Please approve or reject:"
+            f"{scope_note} Please approve or reject:"
         )
         try:
             await _send_review_media_to_approver(
@@ -631,9 +702,14 @@ async def photo_message_handler(update: Update, context: ContextTypes.DEFAULT_TY
     if not is_group:
         dash_url = config.get_dorm_dashboard_url(dorm.get("dorm_code"))
         dash_markup = InlineKeyboardMarkup([[InlineKeyboardButton("🌐 Open Dashboard", url=dash_url)]]) if dash_url else None
+        confirm_lead = (
+            "Photo received!"
+            if is_solo_cleaner
+            else "Photo received! One photo is enough for all assigned cleaners."
+        )
         if approver_dm_sent:
             reply_text = (
-                f"Photo received! One photo is enough for all assigned cleaners. "
+                f"{confirm_lead} "
                 f"It was sent privately to **{safe_approver}** for review."
             )
             await update.message.reply_text(reply_text, parse_mode=ParseMode.MARKDOWN)

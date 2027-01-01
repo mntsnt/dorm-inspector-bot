@@ -996,6 +996,8 @@ async def get_dorm_detail(dorm_identifier: str, request: Request = None) -> Dict
     members_by_id = {m["user_id"]: m["name"] for m in members}
 
     current_date = config.get_current_date()
+    interval_weeks = max(1, min(4, int(dorm.get("cycle_interval_weeks") or 1)))
+    is_solo_dorm = int(dorm.get("cleaners_per_week") or 2) == 1
     week_info = get_dorm_week_info(dorm, pairs, members_by_id, target_date=current_date)
     week_record = (
         await db.ensure_active_week(dorm, pairs, members, week_info)
@@ -1011,7 +1013,12 @@ async def get_dorm_detail(dorm_identifier: str, request: Request = None) -> Dict
         duty_state = f"Schedule starts Monday, {start_d}"
         status_code = "not_started"
     else:
-        duty_state = "In progress (Deadline Friday 8:00 PM)"
+        deadline_label = (
+            f"Deadline Friday {week_info.friday_date.strftime('%b %d')} 8:00 PM"
+            if interval_weeks > 1
+            else "Deadline Friday 8:00 PM"
+        )
+        duty_state = f"In progress ({deadline_label})"
         status_code = "in_progress"
 
         if week_record:
@@ -1045,22 +1052,30 @@ async def get_dorm_detail(dorm_identifier: str, request: Request = None) -> Dict
                 )
                 status_code = "rejected"
             elif week_record.get("done_reported"):
+                reporter_word = "Cleaner" if is_solo_dorm else "Cleaners"
                 duty_state = (
-                    f"Cleaners Reported Cleaned at {cleaned_at} (Photo Awaited)"
-                    if cleaned_at else "Cleaners Reported Done (Photo Awaited)"
+                    f"{reporter_word} Reported Cleaned at {cleaned_at} (Photo Awaited)"
+                    if cleaned_at else f"{reporter_word} Reported Done (Photo Awaited)"
                 )
                 status_code = "done_reported"
 
-    # Next 4 weeks schedule preview (reflect active DB swap overrides for the current week)
+    # Next 4 cycles schedule preview (reflect active DB swap overrides for the current cycle)
     schedule_preview = []
     if pairs:
-        current_monday = config.get_monday_of_week(current_date)
+        base_monday = (
+            week_info.monday_date
+            if (week_info and week_info.week_number >= 1)
+            else config.get_monday_of_week(current_date)
+        )
         from datetime import timedelta
         for i in range(4):
-            tgt_monday = current_monday + timedelta(weeks=i)
+            tgt_monday = base_monday + timedelta(weeks=i * interval_weeks)
             fw = get_dorm_week_info(dorm, pairs, members_by_id, target_date=tgt_monday)
             if fw:
-                is_cur_wk = (tgt_monday == current_monday)
+                is_cur_wk = bool(
+                    (week_info and week_info.week_number >= 1 and fw.week_start == week_info.week_start)
+                    or (not (week_info and week_info.week_number >= 1) and i == 0)
+                )
                 wk_rec = week_record if (is_cur_wk and week_record) else (
                     await db.get_week(fw.week_start, dorm_id=dorm_id) if is_cur_wk else None
                 )
@@ -1075,7 +1090,8 @@ async def get_dorm_detail(dorm_identifier: str, request: Request = None) -> Dict
                     "cleaner3": fw_names[2] if len(fw_names) > 2 else "",
                     "cleaners_display": fw_disp,
                     "cleaners": fw_names,
-                    "is_current": is_cur_wk
+                    "is_current": is_cur_wk,
+                    "interval_weeks": interval_weeks,
                 })
 
     leaderboard = await db.get_tsidat_leaderboard(dorm_id)
@@ -1110,6 +1126,7 @@ async def get_dorm_detail(dorm_identifier: str, request: Request = None) -> Dict
         "dorm_name": dorm["dorm_name"],
         "dorm_code": _dorm_dashboard_code(dorm),
         "cleaners_per_week": dorm.get("cleaners_per_week", 2),
+        "cycle_interval_weeks": interval_weeks,
         "fine_amount": dorm.get("fine_amount", 100),
         "status": dorm.get("status", "active"),
         "members": [{"user_id": m["user_id"], "name": m["name"], "is_admin": m.get("is_admin", 0)} for m in members],
@@ -1306,11 +1323,16 @@ async def get_dashboard_review_photo(
         media_type = photo_response.headers.get("content-type", "image/jpeg").split(";", 1)[0].strip().lower()
         file_lower = (telegram_file.file_path or "").lower()
         if not media_type.startswith("image/"):
-            if file_lower.endswith(".png"):
+            raw_head = photo_response.content[:16]
+            if file_lower.endswith(".png") or raw_head.startswith(b"\x89PNG\r\n\x1a\n"):
                 media_type = "image/png"
-            elif file_lower.endswith(".webp"):
+            elif file_lower.endswith(".webp") or (raw_head.startswith(b"RIFF") and raw_head[8:12] == b"WEBP"):
                 media_type = "image/webp"
-            elif file_lower.endswith((".jpg", ".jpeg")):
+            elif file_lower.endswith(".gif") or raw_head.startswith((b"GIF87a", b"GIF89a")):
+                media_type = "image/gif"
+            elif file_lower.endswith((".heic", ".heif")):
+                media_type = "image/heic"
+            elif file_lower.endswith((".jpg", ".jpeg", ".bmp")) or raw_head.startswith(b"\xff\xd8\xff"):
                 media_type = "image/jpeg"
             else:
                 raise HTTPException(status_code=502, detail="Telegram returned an invalid review image.")
@@ -2177,9 +2199,11 @@ DASHBOARD_HTML = """<!DOCTYPE html>
       const fineEach = Math.floor(fineTotal / teamSize);
       const fineRemainder = fineTotal % teamSize;
 
-      document.getElementById('selected-dorm-fine').innerText = fineRemainder
-        ? `${fineTotal} ETB total (${fineEach}-${fineEach + 1} each)`
-        : `${fineTotal} ETB (${fineEach} each)`;
+      document.getElementById('selected-dorm-fine').innerText = teamSize === 1
+        ? `${fineTotal} ETB`
+        : (fineRemainder
+          ? `${fineTotal} ETB total (${fineEach}-${fineEach + 1} each)`
+          : `${fineTotal} ETB (${fineEach} each)`);
       document.getElementById('selected-dorm-approver').innerText = (curWeek && curWeek.approver) ? curWeek.approver : 'Not assigned';
 
       const isCompleted = curWeek.status_code === 'completed' || curWeek.final_status === 'completed' || curWeek.photo_status === 'approved';
@@ -2189,8 +2213,9 @@ DASHBOARD_HTML = """<!DOCTYPE html>
       const cleanedAt = curWeek.cleaned_at_display || '';
       const cleanedAtSuffix = cleanedAt ? ` • ${cleanedAt}` : '';
 
-      // Week header & badge
-      document.getElementById('selected-dorm-week-header').innerText = `Week ${curWeek.week_number || 1} Duty • ${curWeek.duty_state || 'In Progress'}`;
+      // Cycle/Week header & badge
+      const unitTitle = (data.cycle_interval_weeks || 1) > 1 ? 'Cycle' : 'Week';
+      document.getElementById('selected-dorm-week-header').innerText = `${unitTitle} ${curWeek.week_number || 1} Duty • ${curWeek.duty_state || 'In Progress'}`;
 
       const badge = document.getElementById('selected-dorm-status-badge');
       if (badge) {
@@ -2491,7 +2516,14 @@ DASHBOARD_HTML = """<!DOCTYPE html>
         );
         const result = await response.json();
         if (!response.ok) throw new Error(result.detail || 'Approval failed.');
-        if (status) status.innerText = `Approved at ${result.rating} stars. Cleaners received +${result.tokens_each} tokens each.`;
+        if (status) {
+          const teamCount = (currentDormData.current_week && Array.isArray(currentDormData.current_week.cleaners) && currentDormData.current_week.cleaners.length)
+            || currentDormData.cleaners_per_week
+            || 2;
+          status.innerText = teamCount === 1
+            ? `Approved at ${result.rating} stars. Cleaner received +${result.tokens_each} tokens.`
+            : `Approved at ${result.rating} stars. Cleaners received +${result.tokens_each} tokens each.`;
+        }
         await fetchDashboardData();
       } catch (error) {
         if (status) status.innerText = error.message || 'Approval failed.';

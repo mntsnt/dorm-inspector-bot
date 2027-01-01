@@ -342,6 +342,10 @@ async def build_dorm_context(dorm_id: int, user_id: Optional[int] = None) -> str
     dorm = await db.get_dorm(dorm_id)
     d_name = dorm.get("dorm_name", "Dorm Cleaning Schedule") if dorm else "Dorm Cleaning Schedule"
     fine_amt = dorm.get("fine_amount", 100) if dorm else 100
+    interval_weeks = max(1, min(4, int(dorm.get("cycle_interval_weeks") or 1))) if dorm else 1
+    cleaners_per_week = int(dorm.get("cleaners_per_week") or 2) if dorm else 2
+    cycle_title = "Cycle" if interval_weeks > 1 else "Week"
+    cycle_lower = "cycle" if interval_weeks > 1 else "week"
 
     from scheduler import get_dorm_week_info, get_effective_cleaners
     pairs = await db.get_dorm_pairs(dorm_id)
@@ -362,16 +366,20 @@ async def build_dorm_context(dorm_id: int, user_id: Optional[int] = None) -> str
     duty_str = "Not active"
     eff_cleaner_ids: List[int] = []
     eff_cleaner_names: List[str] = []
-    eff_cleaner_display = "Cleaner 1 & Cleaner 2"
+    eff_cleaner_display = "Cleaner" if cleaners_per_week == 1 else "Cleaner 1 & Cleaner 2"
     record = None
+    is_solo = cleaners_per_week == 1
     if week_info and week_info.week_number >= 1:
-        week_str = f"Week {week_info.week_number} ({week_info.monday_date.strftime('%b %d')} – {week_info.friday_date.strftime('%b %d')})"
+        week_str = f"{cycle_title} {week_info.week_number} ({week_info.monday_date.strftime('%b %d')} – {week_info.friday_date.strftime('%b %d')})"
         record = await db.ensure_active_week(dorm, pairs, members, week_info)
         eff_cleaner_ids, eff_cleaner_names, eff_cleaner_display, _ = get_effective_cleaners(
             week_info, record, members_by_id
         )
+        is_solo = (len(eff_cleaner_ids) == 1) or cleaners_per_week == 1
+        role_word = "Cleaner" if is_solo else "Cleaners"
+        deadline_str = f"Friday {week_info.friday_date.strftime('%b %d')} 8:00 PM" if interval_weeks > 1 else "Friday 8:00 PM"
         approver = "Not yet assigned"
-        status = "In progress (deadline Friday 8:00 PM)"
+        status = f"In progress (deadline {deadline_str})"
         if record:
             app_id = record.get("approver_id")
             if app_id:
@@ -381,12 +389,13 @@ async def build_dorm_context(dorm_id: int, user_id: Optional[int] = None) -> str
                 rating = record.get("rating", 5)
                 status = f"Completed & Approved ({rating}★ Stars)"
             elif final_status == "fined":
-                status = f"Not cleaned. Fined {fine_amt} ETB total."
+                fine_unit = "ETB." if is_solo else "ETB total."
+                status = f"Not cleaned. Fined {fine_amt} {fine_unit}"
             elif record.get("photo_status") == "submitted":
-                status = "Cleaners finished cleaning and submitted photo, waiting for approver review."
+                status = f"{role_word} finished cleaning and submitted photo, waiting for approver review."
             elif record.get("done_reported"):
-                status = "Cleaners reported cleaning complete, waiting for photo proof."
-        duty_str = f"Cleaners: {eff_cleaner_display} | Approver: {approver} | Status: {status}"
+                status = f"{role_word} reported cleaning complete, waiting for photo proof."
+        duty_str = f"{role_word}: {eff_cleaner_display} | Approver: {approver} | Status: {status}"
 
     # Tsidat Leaderboard
     leaderboard = await db.get_tsidat_leaderboard(dorm_id)
@@ -414,12 +423,17 @@ async def build_dorm_context(dorm_id: int, user_id: Optional[int] = None) -> str
     from datetime import timedelta
     upcoming_lines = []
     if dorm and pairs:
-        current_monday = config.get_monday_of_week(today)
+        base_monday = (
+            week_info.monday_date
+            if (week_info and week_info.week_number >= 1)
+            else config.get_monday_of_week(today)
+        )
         for i in range(1, 4):
-            fut_monday = current_monday + timedelta(weeks=i)
+            fut_monday = base_monday + timedelta(weeks=i * interval_weeks)
             fw = get_dorm_week_info(dorm, pairs, members_by_id, target_date=fut_monday)
             if fw:
-                upcoming_lines.append(f"Week {fw.week_number} ({fw.monday_date.strftime('%b %d')}): {fw.cleaner1_name} & {fw.cleaner2_name}")
+                _, _, fw_disp, _ = get_effective_cleaners(fw, None, members_by_id)
+                upcoming_lines.append(f"{cycle_title} {fw.week_number} ({fw.monday_date.strftime('%b %d')} – {fw.friday_date.strftime('%b %d')}): {fw_disp}")
     upcoming_str = "; ".join(upcoming_lines) if upcoming_lines else "Schedule starting soon"
 
     # Resolve speaking user's role context and behavioral memory
@@ -466,7 +480,7 @@ async def build_dorm_context(dorm_id: int, user_id: Optional[int] = None) -> str
 
             if user_id in cleaner_ids:
                 other_cleaners = [name for uid, name in zip(cleaner_ids, eff_cleaner_names) if uid != user_id]
-                partner_str = ", ".join(other_cleaners) if other_cleaners else "solo"
+                partner_str = ", ".join(other_cleaners) if other_cleaners else "Solo (no partner)"
                 if is_approved_or_completed:
                     app_name = members_by_id.get(app_id, "the approver") if app_id else "the approver"
                     user_context = (
@@ -474,9 +488,9 @@ async def build_dorm_context(dorm_id: int, user_id: Optional[int] = None) -> str
                         f"User: {user_display} (ID: {user_id})\n"
                         f"Role: CLEANER (DUTY COMPLETED & APPROVED)\n"
                         f"Partner: {partner_str}\n"
-                        f"Duty Status: COMPLETED & APPROVED! User already cleaned the dorm this week, submitted photo proof, and was APPROVED by {app_name}. They are DONE for the week! No cleaning, reminders, or proof required.\n"
+                        f"Duty Status: COMPLETED & APPROVED! User already cleaned the dorm this {cycle_lower}, submitted photo proof, and was APPROVED by {app_name}. They are DONE for the {cycle_lower}! No cleaning, reminders, or proof required.\n"
                         f"Admin Status: {'Yes (Dorm Admin)' if is_admin else 'No'}\n"
-                        f"Guideline: Never tell this user their duty is on or that they need to clean. Confirm they have successfully completed their duty and are done for the week.{behavior_notes}"
+                        f"Guideline: Never tell this user their duty is on or that they need to clean. Confirm they have successfully completed their duty and are done for the {cycle_lower}.{behavior_notes}"
                     )
                 elif record and has_reported_cleaning:
                     photo_submitted = record.get("photo_status") == "submitted"
@@ -495,12 +509,14 @@ async def build_dorm_context(dorm_id: int, user_id: Optional[int] = None) -> str
                         f"Guideline: Confirm cleaning is done. If photo proof is still missing, ask only for the photo; otherwise tell them to wait for review. Never tell them to clean again.{behavior_notes}"
                     )
                 else:
+                    with_partner = f" with {partner_str}" if other_cleaners else " (solo cleaner)"
+                    deadline_phrase = f"Friday {week_info.friday_date.strftime('%b %d')} 8:00 PM" if interval_weeks > 1 else "Friday 8:00 PM"
                     user_context = (
                         f"\n=== SPEAKING USER CONTEXT ===\n"
                         f"User: {user_display} (ID: {user_id})\n"
                         f"Role: CLEANER ON DUTY\n"
                         f"Partner: {partner_str}\n"
-                        f"Duty Status: YOU ARE ON CLEANING DUTY THIS WEEK with {partner_str}. Deadline is Friday 8:00 PM. Photo proof required.\n"
+                        f"Duty Status: YOU ARE ON CLEANING DUTY THIS {cycle_title.upper()}{with_partner}. Deadline is {deadline_phrase}. Photo proof required.\n"
                         f"Admin Status: {'Yes (Dorm Admin)' if is_admin else 'No'}\n"
                         f"Guideline: If user asks about their cleaning duty or schedule, answer accurately. "
                         f"If user asks general questions or wants to chat (cooking, study, tech, jokes, campus life), answer helpfully with a wide perspective as a friendly dorm mate.{behavior_notes}"
@@ -585,22 +601,29 @@ async def build_dorm_context(dorm_id: int, user_id: Optional[int] = None) -> str
     except Exception:
         ai_engine_line = "AI Engine Configured: Unknown\n"
 
+    fine_rule = (
+        f"Fine Amount: {fine_amt} ETB per missed {cycle_lower}"
+        if cleaners_per_week == 1
+        else f"Fine Amount: {fine_amt} ETB per missed {cycle_lower} (split between cleaners)"
+    )
     return (
         f"Dorm: {d_name}\n"
+        f"Cleaning Cadence: Every {interval_weeks} week{'s' if interval_weeks > 1 else ''}\n"
         f"{dashboard_context}"
         f"{ai_engine_line}"
         f"Today's Date: {today_str}\n"
         f"All Roommates: {all_roommates_str}\n"
         f"Telegram Username Directory (Use ONLY when urgently summoning someone to look at the chat): {uname_dir_str}\n"
-        f"Current Week: {week_str}\n"
+        f"Current {cycle_title}: {week_str}\n"
         f"Current Duty: {duty_str}\n"
-        f"Upcoming Weeks: {upcoming_str}\n"
-        f"Fine Amount: {fine_amt} ETB per missed week (split between cleaners)\n"
+        f"Upcoming {cycle_title}s: {upcoming_str}\n"
+        f"{fine_rule}\n"
         f"Tsidat Tokens Leaderboard: {lb_str}\n"
         f"Unpaid Fines: {fines_str}\n"
-        f"Rules: Duty announced Monday 8:00 AM. Deadline Friday 8:00 PM. Photo proof required. "
+        f"Rules: Duty announced Monday 8:00 AM (every {interval_weeks} week{'s' if interval_weeks > 1 else ''}). "
+        f"Deadline Friday 8:00 PM at end of {cycle_lower}. Photo proof required. "
         f"Approver rates 1-5 stars; cleaners earn up to +25 Tsidat tokens. Room roulette /spin picks roommates for chores. "
-        f"/swap <name> allows a cleaner to swap duty with a roommate for that week only."
+        f"/swap <name> allows a cleaner to swap duty with a roommate for that {cycle_lower} only."
         f"{user_context}"
     )
 

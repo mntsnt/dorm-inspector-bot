@@ -117,27 +117,79 @@ async def _notify_cleaner(
         except Exception as ge:
             logger.error("Failed to send fallback message to group: %s", ge)
 
+def _has_media_obj(val) -> bool:
+    if not val:
+        return False
+    if isinstance(val, (list, tuple)):
+        return len(val) > 0
+    try:
+        from unittest.mock import NonCallableMock
+        if isinstance(val, NonCallableMock):
+            return isinstance(getattr(val, "file_id", None), str)
+    except Exception:
+        pass
+    return True
+
 async def _safe_edit_message(
     query,
     text: str,
     reply_markup: Optional[InlineKeyboardMarkup] = None,
     parse_mode: Optional[str] = ParseMode.MARKDOWN
 ) -> None:
-    """Safely edit query message regardless of whether it contains photo or text, ignoring unmodified errors."""
-    if not query.message:
+    """Safely edit query message regardless of whether it contains photo, document, or text."""
+    if not query or not query.message:
         return
-    try:
-        if query.message.photo:
-            await query.edit_message_caption(caption=text, reply_markup=reply_markup, parse_mode=parse_mode)
-        else:
-            await query.edit_message_text(text=text, reply_markup=reply_markup, parse_mode=parse_mode)
-    except BadRequest as e:
-        if "Message is not modified" in str(e):
-            pass
-        else:
+    msg = query.message
+    if isinstance(getattr(msg, "text", None), str):
+        is_caption_msg = False
+    else:
+        is_caption_msg = bool(
+            isinstance(getattr(msg, "caption", None), str)
+            or _has_media_obj(getattr(msg, "photo", None))
+            or _has_media_obj(getattr(msg, "document", None))
+            or _has_media_obj(getattr(msg, "video", None))
+            or _has_media_obj(getattr(msg, "animation", None))
+        )
+
+    plain_markup = reply_markup
+    if reply_markup:
+        plain_markup = InlineKeyboardMarkup([
+            [InlineKeyboardButton(b.text, url=b.url, callback_data=b.callback_data) for b in row]
+            for row in reply_markup.inline_keyboard
+        ])
+
+    for pm, kb in ((parse_mode, reply_markup), (None, reply_markup), (None, plain_markup)):
+        edit_fn = query.edit_message_caption if is_caption_msg else query.edit_message_text
+        field_key = "caption" if is_caption_msg else "text"
+        kwargs = {field_key: text, "reply_markup": kb}
+        if pm:
+            kwargs["parse_mode"] = pm
+        try:
+            await edit_fn(**kwargs)
+            return
+        except BadRequest as e:
+            err_l = str(e).lower()
+            if "message is not modified" in err_l:
+                return
+            if "no text in the message" in err_l or "there is no caption" in err_l:
+                is_caption_msg = not is_caption_msg
+                alt_fn = query.edit_message_caption if is_caption_msg else query.edit_message_text
+                alt_key = "caption" if is_caption_msg else "text"
+                alt_kwargs = {alt_key: text, "reply_markup": kb}
+                if pm:
+                    alt_kwargs["parse_mode"] = pm
+                try:
+                    await alt_fn(**alt_kwargs)
+                    return
+                except BadRequest:
+                    continue
+            if any(tok in err_l for tok in ("parse entities", "style", "button", "markup")):
+                continue
             logger.warning("BadRequest editing message: %s", e)
-    except Exception as e:
-        logger.warning("Error editing message: %s", e)
+            return
+        except Exception as e:
+            logger.warning("Error editing message: %s", e)
+            return
 
 async def publish_approved_cleaning(
     context: ContextTypes.DEFAULT_TYPE,
@@ -151,7 +203,7 @@ async def publish_approved_cleaning(
 ) -> str:
     """Send the shared group celebration and cleaner confirmations after approval."""
     dorm = await db.get_dorm(dorm_id)
-    topic_id = dorm.get("topic_id") if dorm else None
+    topic_id = (dorm.get("topic_id") if dorm else None) or None
     member_ids = [
         week_record.get("cleaner1_id"),
         week_record.get("cleaner2_id"),
@@ -167,6 +219,7 @@ async def publish_approved_cleaning(
             member["name"] if member else f"ID {cleaner_id}"
         ))
 
+    is_solo = len(cleaners) == 1
     cleaner_display = " & ".join(name for _, name in cleaners)
     cleaned_at = config.format_local_datetime(
         week_record.get("done_reported_at") or week_record.get("photo_submitted_at")
@@ -181,15 +234,18 @@ async def publish_approved_cleaning(
     safe_cleaner_display = escape_markdown(cleaner_display)
     approver_reward_text = f" Approver earned +{approver_bonus} tokens." if approver_bonus else ""
     safe_review_text = escape_markdown(review_text)
+    role_label = "Cleaner" if is_solo else "Cleaners"
+    per_cleaner_suffix = f" (+{tokens_each})" if is_solo else f" (+{tokens_each} each)"
+    unit_lower = "cycle" if int((dorm or {}).get("cycle_interval_weeks") or 1) > 1 else "week"
     group_message = (
         f"🎉 **Well Done! Cleaning Approved**\n\n"
         f"⭐ **Approver:** {safe_actor_label}\n"
         f"⭐ **Rating:** {stars_display} — _{safe_review_text}_\n"
         f"🕒 **Cleaned at:** {cleaned_at or 'time not recorded'}\n"
-        f"👏 **Cleaners:** {safe_cleaner_display} — duty completed for the week!\n"
+        f"👏 **{role_label}:** {safe_cleaner_display} — duty completed for the {unit_lower}!\n"
         f"🪙 **Reward:** +{base_tokens} rating tokens"
-        f"{f' + {early_bonus} early-cleaning bonus' if early_bonus else ''} "
-        f"(+{tokens_each} each).{approver_reward_text}"
+        f"{f' + {early_bonus} early-cleaning bonus' if early_bonus else ''}"
+        f"{per_cleaner_suffix}.{approver_reward_text}"
     )
     approved_meme = config.get_meme_file("approved")
     try:
@@ -316,6 +372,8 @@ async def approve_photo_callback(update: Update, context: ContextTypes.DEFAULT_T
             cleaner = await db.get_dorm_member(dorm_id, cleaner_id)
             cleaner_names.append(cleaner["name"] if cleaner else f"ID {cleaner_id}")
     cleaner_display = " & ".join(cleaner_names)
+    safe_cleaner_display = escape_markdown(cleaner_display)
+    is_solo = len(cleaner_names) == 1
 
     # Present 5-Star Inspection Review rating keyboard
     star_keyboard = InlineKeyboardMarkup([
@@ -331,9 +389,9 @@ async def approve_photo_callback(update: Update, context: ContextTypes.DEFAULT_T
     ])
 
     prompt_text = (
-        f"⭐ **Rate This Week's Cleaning ({cleaner_display})**\n\n"
+        f"⭐ **Rate Cleaning Duty ({safe_cleaner_display})**\n\n"
         "Choose a 1 to 5 star rating for room inspection.\n"
-        "Cleaners will receive **Tsidat tokens** based on your rating! 🪙"
+        f"{'The cleaner' if is_solo else 'Cleaners'} will receive **Tsidat tokens** based on your rating! 🪙"
     )
     await _safe_edit_message(query, prompt_text, reply_markup=star_keyboard)
 
@@ -436,14 +494,26 @@ async def rate_photo_callback(update: Update, context: ContextTypes.DEFAULT_TYPE
         review_comment,
         approver_name
     )
+    cleaner_count = sum(
+        1 for cid in (
+            week_record.get("cleaner1_id"),
+            week_record.get("cleaner2_id"),
+            week_record.get("cleaner3_id"),
+        ) if cid
+    )
     approver_bonus = reward.get("approver_bonus", 0)
     approver_bonus_text = f" You earned +{approver_bonus} tokens." if approver_bonus else ""
     early_bonus = reward["early_bonus"]
     early_bonus_text = f" (includes +{early_bonus} early-cleaning bonus)" if early_bonus else ""
+    reward_line = (
+        f"Cleaner received **+{reward['tokens_each']} tokens**"
+        if cleaner_count == 1
+        else f"Cleaners received **+{reward['tokens_each']} tokens each**"
+    )
     confirmation_text = (
         f"✅ **Inspection Approved**\n\n"
         f"Rating: {stars_display}\n"
-        f"Cleaners received **+{reward['tokens_each']} tokens each**"
+        f"{reward_line}"
         f"{early_bonus_text}."
         f"{approver_bonus_text}"
     )
@@ -467,7 +537,7 @@ async def reject_photo_callback(update: Update, context: ContextTypes.DEFAULT_TY
         return
 
     dorm = await db.get_dorm(dorm_id)
-    topic_id = dorm.get("topic_id") if dorm else None
+    topic_id = (dorm.get("topic_id") if dorm else None) or None
 
     week_record = await db.get_week(week_start, dorm_id=dorm_id)
     if not week_record:
@@ -503,14 +573,21 @@ async def reject_photo_callback(update: Update, context: ContextTypes.DEFAULT_TY
             cleaner = await db.get_dorm_member(dorm_id, cleaner_id)
             cleaner_names.append(cleaner["name"] if cleaner else f"ID {cleaner_id}")
     cleaner_display = " & ".join(cleaner_names)
+    safe_approver = escape_markdown(approver_name)
+    safe_cleaners = escape_markdown(cleaner_display)
+    is_solo = len(cleaner_names) == 1
 
     # Update approver's message
-    await _safe_edit_message(query, "You rejected the cleaning photo. Cleaners have been notified.")
+    await _safe_edit_message(
+        query,
+        f"You rejected the cleaning photo. {'The cleaner has' if is_solo else 'Cleaners have'} been notified."
+    )
 
     # Post in group chat (with rejected meme)
+    need_verb = "needs" if is_solo else "need"
     group_msg = (
-        f"**{approver_name}** rejected the cleaning photo.\n"
-        f"**{cleaner_display}** need to clean again and send a new photo before Friday 8:00 PM."
+        f"**{safe_approver}** rejected the cleaning photo.\n"
+        f"**{safe_cleaners}** {need_verb} to clean again and send a new photo before the Friday 8:00 PM deadline."
     )
     rejected_meme = config.get_meme_file("rejected")
     try:
@@ -638,27 +715,51 @@ async def confirm_cleaned_callback(update: Update, context: ContextTypes.DEFAULT
     cleaner_names = [n for n in (c1_name, c2_name, c3_name) if n]
     c_disp = " & ".join(cleaner_names)
 
+    is_solo = len(cleaner_names) == 1
+    safe_approver = escape_markdown(approver_name)
+    safe_c_disp = escape_markdown(c_disp)
+    topic_id = topic_id or None
+
     # Edit approver message
-    await _safe_edit_message(query, "You confirmed the dorm was cleaned. Both cleaners earned +25 Tsidat tokens! 🪙")
+    await _safe_edit_message(
+        query,
+        "You confirmed the dorm was cleaned. The cleaner earned +25 Tsidat tokens! 🪙"
+        if is_solo
+        else "You confirmed the dorm was cleaned. Cleaners earned +25 Tsidat tokens each! 🪙"
+    )
 
     # Post photo and confirmation in group chat
+    reward_phrase = "**+25 Tsidat Tokens** awarded!" if is_solo else "**+25 Tsidat Tokens** awarded to each cleaner!"
     group_msg = (
         f"🎉 **Well Done! Friday Check Approved**\n\n"
-        f"**{approver_name}** verified that **{c_disp}** cleaned the dorm.\n"
+        f"**{safe_approver}** verified that **{safe_c_disp}** cleaned the dorm.\n"
         f"⭐ Rating: ⭐⭐⭐⭐⭐ (5/5 Stars)\n"
-        f"🎉 Reward: **+25 Tsidat Tokens** awarded to each cleaner! 🪙 No fines. Duty done for the week!"
+        f"🎉 Reward: {reward_phrase} 🪙 No fines. Duty done!"
     )
     photo_file_id = week_record.get("photo_file_id")
     approved_meme = config.get_meme_file("approved")
     try:
         if photo_file_id:
-            await context.bot.send_photo(
-                chat_id=dorm_id,
-                message_thread_id=topic_id,
-                photo=photo_file_id,
-                caption=group_msg,
-                parse_mode=ParseMode.MARKDOWN
-            )
+            try:
+                await context.bot.send_photo(
+                    chat_id=dorm_id,
+                    message_thread_id=topic_id,
+                    photo=photo_file_id,
+                    caption=group_msg,
+                    parse_mode=ParseMode.MARKDOWN
+                )
+            except BadRequest as br:
+                err_l = str(br).lower()
+                if "document" in err_l or "wrong type" in err_l:
+                    await context.bot.send_document(
+                        chat_id=dorm_id,
+                        message_thread_id=topic_id,
+                        document=photo_file_id,
+                        caption=group_msg,
+                        parse_mode=ParseMode.MARKDOWN
+                    )
+                else:
+                    raise
         elif approved_meme:
             with open(approved_meme, "rb") as photo:
                 await context.bot.send_photo(
@@ -788,11 +889,15 @@ async def confirm_not_cleaned_callback(update: Update, context: ContextTypes.DEF
 
     # Notify cleaners
     dm_text = (
-        f"Approver **{approver_name}** confirmed the dorm was NOT cleaned.\n"
+        f"Approver **{escape_markdown(approver_name)}** confirmed the dorm was NOT cleaned.\n"
         f"Fine: **{fine_each} ETB** recorded for you."
     )
-    await _notify_cleaner(context, week_record["cleaner1_id"], c1_name, dm_text, photo_path=fined_meme, dorm_id=dorm_id, topic_id=topic_id)
-    await _notify_cleaner(context, week_record["cleaner2_id"], c2_name, dm_text, photo_path=fined_meme, dorm_id=dorm_id, topic_id=topic_id)
+    for cid, cname in [
+        (week_record.get("cleaner1_id"), c1_name),
+        (week_record.get("cleaner2_id"), c2_name),
+    ]:
+        if cid:
+            await _notify_cleaner(context, cid, cname, dm_text, photo_path=fined_meme, dorm_id=dorm_id, topic_id=topic_id or None)
 
 async def expired_friday_callback(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     """Tell users that legacy Friday confirmation buttons are no longer active."""

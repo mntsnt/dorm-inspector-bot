@@ -7,6 +7,7 @@ Idempotent and resilient against bot downtime and restarts.
 
 from dataclasses import dataclass
 from datetime import date, datetime, timedelta
+import json
 import logging
 from pathlib import Path
 import random
@@ -37,6 +38,11 @@ class DormWeekInfo:
     friday_date: date
     cleaner3_id: int = 0
     cleaner3_name: str = ""
+    interval_weeks: int = 1
+
+    @property
+    def is_solo(self) -> bool:
+        return len(self.cleaners) == 1
 
     @property
     def cleaners(self) -> List[tuple[int, str]]:
@@ -66,19 +72,35 @@ class DormWeekInfo:
             return f"{names[0]} & {names[1]}"
         return f"{', '.join(names[:-1])} & {names[-1]}"
 
+def _load_cycle_anchor(dorm_id: Optional[int]) -> Optional[Dict[str, Any]]:
+    """Load optional mid-stream interval anchor for dorm_id without failing if unset."""
+    if not dorm_id:
+        return None
+    try:
+        raw = db._get_setting_sync(f"dorm_cycle_anchor_{int(dorm_id)}")
+        if not raw:
+            return None
+        data = json.loads(raw)
+        if isinstance(data, dict) and data.get("anchor_monday"):
+            return data
+    except Exception:
+        pass
+    return None
+
 def get_dorm_week_info(
     dorm: Dict[str, Any],
     pairs: List[Dict[str, Any]],
     members_by_id: Dict[int, str],
     target_date: Optional[date] = None,
 ) -> Optional[DormWeekInfo]:
-    """Calculate the weekly cleaning duty for a specific dorm based on its start_date and pairs."""
+    """Calculate the cleaning duty cycle for a dorm based on start_date, cycle_interval_weeks, and pairs."""
     if not pairs:
         return None
 
     if target_date is None:
         target_date = config.get_current_date()
 
+    interval_weeks = max(1, min(4, int(dorm.get("cycle_interval_weeks") or 1)))
     start_date_str = dorm.get("start_date") or getattr(config, "START_DATE_STR", "2026-11-23")
     try:
         start_date_obj = datetime.strptime(start_date_str, "%Y-%m-%d").date()
@@ -88,11 +110,41 @@ def get_dorm_week_info(
     start_base_monday = config.get_monday_of_week(start_date_obj)
     target_monday = config.get_monday_of_week(target_date)
 
-    days_diff = (target_monday - start_base_monday).days
-    weeks_diff = days_diff // 7
-    week_number = weeks_diff + 1
+    anchor = _load_cycle_anchor(dorm.get("dorm_id"))
+    used_anchor = False
+    if anchor:
+        try:
+            anchor_monday = config.get_monday_of_week(
+                datetime.strptime(str(anchor["anchor_monday"]), "%Y-%m-%d").date()
+            )
+            if target_monday >= anchor_monday:
+                anchor_cycle = int(anchor.get("anchor_cycle") or 1)
+                anchor_pair_idx = int(anchor.get("anchor_pair_idx") or 0)
+                weeks_since = (target_monday - anchor_monday).days // 7
+                cycle_offset = weeks_since // interval_weeks
+                week_number = anchor_cycle + cycle_offset
+                pair_index = (anchor_pair_idx + cycle_offset) % len(pairs)
+                cycle_start_monday = anchor_monday + timedelta(weeks=cycle_offset * interval_weeks)
+                friday_date = cycle_start_monday + timedelta(days=interval_weeks * 7 - 3)
+                used_anchor = True
+        except Exception:
+            used_anchor = False
 
-    pair_index = 0 if week_number < 1 else (week_number - 1) % len(pairs)
+    if not used_anchor:
+        days_diff = (target_monday - start_base_monday).days
+        weeks_diff = days_diff // 7
+        if weeks_diff < 0:
+            week_number = weeks_diff + 1
+            pair_index = 0
+            cycle_start_monday = target_monday
+            friday_date = cycle_start_monday + timedelta(days=interval_weeks * 7 - 3)
+        else:
+            cycle_index = weeks_diff // interval_weeks
+            week_number = cycle_index + 1
+            pair_index = cycle_index % len(pairs)
+            cycle_start_monday = start_base_monday + timedelta(weeks=cycle_index * interval_weeks)
+            friday_date = cycle_start_monday + timedelta(days=interval_weeks * 7 - 3)
+
     pair = pairs[pair_index]
     c1_id = pair["cleaner1_id"]
     c2_id = pair.get("cleaner2_id", 0)
@@ -101,19 +153,19 @@ def get_dorm_week_info(
     c1_name = members_by_id.get(c1_id, f"ID {c1_id}")
     c2_name = members_by_id.get(c2_id, f"ID {c2_id}") if c2_id else ""
     c3_name = members_by_id.get(c3_id, f"ID {c3_id}") if c3_id else ""
-    friday_date = target_monday + timedelta(days=4)
 
     return DormWeekInfo(
-        week_start=target_monday.strftime("%Y-%m-%d"),
+        week_start=cycle_start_monday.strftime("%Y-%m-%d"),
         week_number=week_number,
         cleaner1_id=c1_id,
         cleaner2_id=c2_id,
         cleaner1_name=c1_name,
         cleaner2_name=c2_name,
-        monday_date=target_monday,
+        monday_date=cycle_start_monday,
         friday_date=friday_date,
         cleaner3_id=c3_id,
         cleaner3_name=c3_name,
+        interval_weeks=interval_weeks,
     )
 
 def get_effective_cleaners(
@@ -385,19 +437,32 @@ async def send_dorm_announcement(
     approver_id = week_record["approver_id"]
     approver_name = members_by_id.get(approver_id, f"ID {approver_id}")
     cleaner_disp = week_info.cleaner_display
+    is_solo = week_info.is_solo
+    interval_weeks = getattr(week_info, "interval_weeks", 1) or 1
+    role_heading = "Cleaner" if is_solo else "Cleaners"
+    cycle_note = f" (Every {interval_weeks} weeks)" if interval_weeks > 1 else ""
+    deadline_str = (
+        f"Friday, {week_info.friday_date.strftime('%b %d')} at 8:00 PM"
+        if interval_weeks > 1
+        else "Friday 8:00 PM"
+    )
+    cheer_line = (
+        f"💬 Roommates, let's encourage **{cleaner_disp}**! Feel free to lend a hand if you'd like. 🙌"
+        if is_solo
+        else f"💬 Roommates, let's encourage **{cleaner_disp}** to keep them motivated! Feel free to help them with cleaning if you like. 🙌"
+    )
 
     # 1. Post in the dorm group chat
     group_text = (
-        f"📢 **Week {week_info.week_number} Duty Announcement!**\n\n"
-        f"Cleaners this week: **{cleaner_disp}**\n"
+        f"📢 **Week {week_info.week_number} Duty Announcement!**{cycle_note}\n\n"
+        f"{role_heading} this {'cycle' if interval_weeks > 1 else 'week'}: **{cleaner_disp}**\n"
         f"Approver: **{approver_name}**\n"
-        f"Deadline: Friday 8:00 PM\n\n"
-        f"💬 Roommates, let's encourage **{cleaner_disp}** to keep them motivated! "
-        f"Feel free to help them with cleaning if you like. 🙌"
+        f"Deadline: {deadline_str}\n\n"
+        f"{cheer_line}"
     )
 
     announcement_meme = config.get_meme_file("announcement")
-    topic_id = dorm.get("topic_id")
+    topic_id = dorm.get("topic_id") or None
 
     success, detail = await post_group_announcement_safe(
         context, dorm_id, topic_id, group_text, announcement_meme
@@ -423,9 +488,11 @@ async def send_dorm_announcement(
             except Exception:
                 pass
 
-    # 2. Private DMs to Cleaners
+    # 2. Private DMs to Cleaner(s)
+    btn_label = "✅ I cleaned" if is_solo else "✅ We cleaned"
+    tap_label = "I cleaned" if is_solo else "We cleaned"
     cleaner_btn = InlineKeyboardMarkup([
-        [InlineKeyboardButton("✅ We cleaned", callback_data=f"cleaned_{dorm_id}_{week_info.week_start}", style="success")]
+        [InlineKeyboardButton(btn_label, callback_data=f"cleaned_{dorm_id}_{week_info.week_start}", style="success")]
     ])
     for c_id, c_name in week_info.cleaners:
         if not c_id:
@@ -437,9 +504,9 @@ async def send_dorm_announcement(
             user_id=c_id,
             member_name=c_name,
             text=(
-                f"You have cleaning duty this week{partner_str}.\n"
-                f"Deadline: Friday 8:00 PM.\n\n"
-                "When done, tap 'We cleaned' below and send a photo."
+                f"You have cleaning duty this {'cycle' if interval_weeks > 1 else 'week'}{partner_str}.\n"
+                f"Deadline: {deadline_str}.\n\n"
+                f"When done, tap '{tap_label}' below and send a photo."
             ),
             reply_markup=cleaner_btn,
             dorm_id=dorm_id,
@@ -449,9 +516,9 @@ async def send_dorm_announcement(
 
     # 3. Private DM to Approver
     approver_dm_text = (
-        f"You are this week's approver.\n"
-        f"Cleaners: **{cleaner_disp}**.\n\n"
-        "Please check their photo when they send it."
+        f"You are this {'cycle' if interval_weeks > 1 else 'week'}'s approver.\n"
+        f"{role_heading}: **{cleaner_disp}**.\n\n"
+        + ("Please check the photo when submitted." if is_solo else "Please check their photo when they send it.")
     )
     await send_dm_with_fallback(
         context,
@@ -533,22 +600,38 @@ async def send_dorm_cleaner_reminder(
     ):
         return False
 
-    deadline = datetime.combine(week_info.friday_date, config.CHECK_TIME)
+    deadline = _localize_dt(week_info.friday_date, config.CHECK_TIME)
     if current_time >= deadline:
         return False
 
-    if not await db.claim_week_reminder(week_info.week_start, dorm_id=dorm_id, interval_hours=6):
+    days_left = (week_info.friday_date - now_date).days
+    rem_interval = 24 if days_left > 3 else 6
+    if not await db.claim_week_reminder(week_info.week_start, dorm_id=dorm_id, interval_hours=rem_interval):
         return False
 
+    _, _, _, effective_cleaners = get_effective_cleaners(week_info, week_record, members_by_id)
+    is_solo = len(effective_cleaners) == 1
+    btn_label = "✅ I cleaned" if is_solo else "✅ We cleaned"
+    _raw_iw = getattr(week_info, "interval_weeks", 1)
+    if not isinstance(_raw_iw, int) or isinstance(_raw_iw, bool):
+        _raw_iw = dorm.get("cycle_interval_weeks") or 1
+    try:
+        interval_weeks = max(1, int(_raw_iw))
+    except (TypeError, ValueError):
+        interval_weeks = 1
+    deadline_str = (
+        f"Friday, {week_info.friday_date.strftime('%b %d')} at 8:00 PM"
+        if interval_weeks > 1
+        else "Friday 8:00 PM"
+    )
     cleaner_btn = InlineKeyboardMarkup([
-        [InlineKeyboardButton("✅ We cleaned", callback_data=f"cleaned_{dorm_id}_{week_info.week_start}", style="success")]
+        [InlineKeyboardButton(btn_label, callback_data=f"cleaned_{dorm_id}_{week_info.week_start}", style="success")]
     ])
     reminder_text = (
-        "Reminder: You have cleaning duty this week.\n"
-        "Deadline: Friday 8:00 PM. Send a photo once done."
+        f"Reminder: You have cleaning duty this {'cycle' if interval_weeks > 1 else 'week'}.\n"
+        f"Deadline: {deadline_str}. Send a photo once done."
     )
 
-    _, _, _, effective_cleaners = get_effective_cleaners(week_info, week_record, members_by_id)
     reminder_meme = config.get_meme_file("reminder")
     for c_id, c_name in effective_cleaners:
         if not c_id:
@@ -607,11 +690,13 @@ async def send_dorm_friday_last_chance_reminder(
         return False
     await db.set_setting(claim_key, "1")
 
-    topic_id = dorm.get("topic_id")
+    topic_id = dorm.get("topic_id") or None
     fine_amount = dorm.get("fine_amount", config.FINE_TOTAL)
     deadline_label = deadline.strftime("%I:%M %p").lstrip("0")
+    _, _, _, effective_cleaners = get_effective_cleaners(week_info, week_record, members_by_id)
+    is_solo = len(effective_cleaners) == 1
     cleaner_btn = InlineKeyboardMarkup([
-        [InlineKeyboardButton("✅ We cleaned", callback_data=f"cleaned_{dorm_id}_{week_info.week_start}", style="success")]
+        [InlineKeyboardButton("✅ I cleaned" if is_solo else "✅ We cleaned", callback_data=f"cleaned_{dorm_id}_{week_info.week_start}", style="success")]
     ])
     reminder_text = (
         f"⏳ **Last-Chance Cleaning Reminder**\n\n"
@@ -619,7 +704,6 @@ async def send_dorm_friday_last_chance_reminder(
         f"No cleaning photo has been submitted yet—send your photo in DM before the deadline to avoid the **{fine_amount} ETB** fine."
     )
 
-    _, _, _, effective_cleaners = get_effective_cleaners(week_info, week_record, members_by_id)
     sent_any = False
     for c_id, c_name in effective_cleaners:
         if not c_id:
@@ -712,22 +796,28 @@ async def send_dorm_friday_check(
         return False
 
     cleaner_disp = " & ".join(outcome["cleaner_names"])
+    is_solo = len(outcome["cleaner_ids"]) == 1
     fine_meme = config.get_meme_file("fined")
+    next_cycle_word = "cycle's" if int(dorm.get("cycle_interval_weeks") or 1) > 1 else "week's"
+    fine_summary = (
+        f"Fine: {outcome['cleaner_names'][0]} — {outcome['fine_amounts'][0]} ETB."
+        if is_solo
+        else f"Fines: {', '.join(f'{name} — {amount} ETB' for name, amount in zip(outcome['cleaner_names'], outcome['fine_amounts']))} ({outcome['fine_total']} ETB total)."
+    )
     group_msg = (
         f"⏰ **Cleaning deadline passed**\n\n"
         f"No approved photo was received for **{cleaner_disp}** by Friday 8:00 PM.\n"
-        f"Fines: {', '.join(f'{name} — {amount} ETB' for name, amount in zip(outcome['cleaner_names'], outcome['fine_amounts']))} "
-        f"({outcome['fine_total']} ETB total). Next week's rotation continues as scheduled."
+        f"{fine_summary} Next {next_cycle_word} rotation continues as scheduled."
     )
-    await post_group_announcement_safe(context, dorm_id, topic_id, group_msg, fine_meme)
+    await post_group_announcement_safe(context, dorm_id, topic_id or None, group_msg, fine_meme)
 
     for cleaner_id, cleaner_name, fine_amount in zip(
         outcome["cleaner_ids"], outcome["cleaner_names"], outcome["fine_amounts"]
     ):
         dm_text = (
-            "The cleaning week closed without an approved photo by Friday 8:00 PM.\n"
+            f"The cleaning {next_cycle_word[:-2]} closed without an approved photo by Friday 8:00 PM.\n"
             f"A fine of **{fine_amount} ETB** was recorded for you. "
-            "The next week's rotation continues as scheduled."
+            f"The next {next_cycle_word} rotation continues as scheduled."
         )
         await send_dm_with_fallback(
             context,
@@ -773,8 +863,10 @@ async def auto_approve_stale_submission(
         return False
 
     try:
+        dorm = await db.get_dorm(dorm_id)
+        interval_weeks = max(1, min(4, int((dorm or {}).get("cycle_interval_weeks") or 1)))
         week_start_date = datetime.strptime(str(week_record["week_start"]), "%Y-%m-%d").date()
-        friday_deadline = _localize_dt(week_start_date + timedelta(days=4), config.CHECK_TIME)
+        friday_deadline = _localize_dt(week_start_date + timedelta(days=interval_weeks * 7 - 3), config.CHECK_TIME)
         effective_timeout = max(timeout_at, friday_deadline + timedelta(hours=24))
     except (KeyError, ValueError, TypeError):
         effective_timeout = timeout_at

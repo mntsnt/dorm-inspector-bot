@@ -253,45 +253,28 @@ async def setup_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -> N
     roster_count = f"{connected_count}/{expected_members}" if expected_members else "not set"
     team_size = dorm.get("cleaners_per_week", 2)
     fine_amount = dorm.get("fine_amount", 100)
+    interval_weeks = max(1, min(4, int(dorm.get("cycle_interval_weeks") or 1)))
+    interval_label = "Every week" if interval_weeks == 1 else f"Every {interval_weeks} weeks"
+    fine_share_label = f"{fine_amount} ETB" if team_size == 1 else f"{fine_amount // team_size} ETB each"
 
     setup_text = (
         f"🧼 **Dorm Inspector Setup: {dorm_name}**\n\n"
         f"Admin: **{user.first_name}** (Send `/name <your_name>` to adjust display name)\n"
-        f"Cleaners: **{team_size} member{'s' if team_size > 1 else ''} per week** (Select below to adjust)\n"
-        f"Fine: **{fine_amount} ETB total** ({fine_amount // team_size} ETB each)\n\n"
+        f"Cleaners: **{team_size} member{'s' if team_size > 1 else ''} per cycle** (Select below to adjust)\n"
+        f"Interval: **{interval_label}**\n"
+        f"Fine: **{fine_amount} ETB total** ({fine_share_label})\n\n"
         f"Connected roommates: **{roster_count}**\n"
         "Set the expected roommate count, then invite everyone (including yourself) to connect before launching:"
     )
 
-    keyboard = InlineKeyboardMarkup([
-        [InlineKeyboardButton("➕ Tap to Join Dorm", url=join_url, style="primary")],
-        [InlineKeyboardButton(
-            f"👥 Expected roommates: {expected_members or 'Set count'}",
-            callback_data=f"setup_roster_{dorm_id}"
-        )],
-        [
-            InlineKeyboardButton(f"👥 Members ({member_count})", callback_data=f"setup_members_{dorm_id}"),
-            InlineKeyboardButton("⚙️ Settings", callback_data=f"setup_settings_{dorm_id}")
-        ],
-        [
-            InlineKeyboardButton(
-                f"{'✅ ' if team_size == 1 else ''}1 Cleaner",
-                callback_data=f"setteam_{dorm_id}_1",
-                style="primary" if team_size == 1 else None
-            ),
-            InlineKeyboardButton(
-                f"{'✅ ' if team_size == 2 else ''}2 Cleaners",
-                callback_data=f"setteam_{dorm_id}_2",
-                style="primary" if team_size == 2 else None
-            ),
-            InlineKeyboardButton(
-                f"{'✅ ' if team_size == 3 else ''}3 Cleaners",
-                callback_data=f"setteam_{dorm_id}_3",
-                style="primary" if team_size == 3 else None
-            ),
-        ],
-        [InlineKeyboardButton("🚀 Launch when roster is ready", callback_data=f"setup_launch_{dorm_id}", style="success")]
-    ])
+    keyboard = _build_setup_keyboard(
+        dorm_id=dorm_id,
+        join_url=join_url,
+        expected_members=expected_members,
+        member_count=member_count,
+        team_size=team_size,
+        interval_weeks=interval_weeks,
+    )
 
     await msg.reply_text(setup_text, reply_markup=keyboard, parse_mode=ParseMode.MARKDOWN)
 
@@ -516,11 +499,15 @@ async def setup_settings_callback(update: Update, context: ContextTypes.DEFAULT_
 
     current_fine = dorm.get("fine_amount", 100)
     current_team = dorm.get("cleaners_per_week", 2)
+    current_interval = max(1, min(4, int(dorm.get("cycle_interval_weeks") or 1)))
+    interval_label = "Every week" if current_interval == 1 else f"Every {current_interval} weeks"
     expected_members = dorm.get("expected_members") or "Not set"
+    fine_share_label = f"{current_fine} ETB" if current_team == 1 else f"{current_fine // current_team} ETB each cleaner"
     settings_text = (
         f"⚙️ **Settings for {dorm['dorm_name']}:**\n\n"
-        f"• Cleaning Team Size: **{current_team} cleaner(s) per week**\n"
-        f"• Fine Amount: **{current_fine} ETB total** ({current_fine // current_team} ETB each cleaner)\n\n"
+        f"• Cleaning Team Size: **{current_team} cleaner{'s' if current_team > 1 else ''} per cycle**\n"
+        f"• Cleaning Interval: **{interval_label}**\n"
+        f"• Fine Amount: **{current_fine} ETB total** ({fine_share_label})\n\n"
         f"• Expected Roommates: **{expected_members}**\n"
         "Use `/setmembers <total>` to set the roster size (include the admin).\n\n"
         "Choose an option below to adjust:"
@@ -528,9 +515,15 @@ async def setup_settings_callback(update: Update, context: ContextTypes.DEFAULT_
 
     keyboard = InlineKeyboardMarkup([
         [
-            InlineKeyboardButton("👤 1 Cleaner/Wk", callback_data=f"setteam_{dorm_id}_1"),
-            InlineKeyboardButton("👥 2 Cleaners/Wk", callback_data=f"setteam_{dorm_id}_2"),
-            InlineKeyboardButton("👥+ 3 Cleaners/Wk", callback_data=f"setteam_{dorm_id}_3"),
+            InlineKeyboardButton("👤 1 Cleaner", callback_data=f"setteam_{dorm_id}_1"),
+            InlineKeyboardButton("👥 2 Cleaners", callback_data=f"setteam_{dorm_id}_2"),
+            InlineKeyboardButton("👥+ 3 Cleaners", callback_data=f"setteam_{dorm_id}_3"),
+        ],
+        [
+            InlineKeyboardButton(f"{'✅ ' if current_interval == 1 else ''}1 Wk", callback_data=f"setinterval_{dorm_id}_1"),
+            InlineKeyboardButton(f"{'✅ ' if current_interval == 2 else ''}2 Wks", callback_data=f"setinterval_{dorm_id}_2"),
+            InlineKeyboardButton(f"{'✅ ' if current_interval == 3 else ''}3 Wks", callback_data=f"setinterval_{dorm_id}_3"),
+            InlineKeyboardButton(f"{'✅ ' if current_interval == 4 else ''}4 Wks", callback_data=f"setinterval_{dorm_id}_4"),
         ],
         [
             InlineKeyboardButton("50 ETB Fine", callback_data=f"setfine_{dorm_id}_50"),
@@ -630,6 +623,72 @@ async def setup_back_callback(update: Update, context: ContextTypes.DEFAULT_TYPE
         pass
     await _render_setup_card(query, context, dorm_id)
 
+async def setinterval_callback(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    """Update cleaning cycle interval (1-4 weeks) during setup."""
+    query = update.callback_query
+    if not query:
+        return
+    user = query.from_user
+
+    parts = query.data.split("_")
+    dorm_id = int(parts[1])
+    new_interval = int(parts[2])
+
+    dorm = await db.get_dorm(dorm_id)
+    if not dorm or user.id != dorm["admin_id"]:
+        await query.answer("Only the dorm admin can change the cleaning interval.", show_alert=True)
+        return
+    if dorm.get("status") != "setup":
+        await query.answer("Use /setinterval in your group to adjust an active dorm's interval.", show_alert=True)
+        return
+
+    if new_interval not in (1, 2, 3, 4):
+        new_interval = 1
+
+    await db.set_dorm_interval(dorm_id, new_interval, clear_anchor=True)
+    label = "every week" if new_interval == 1 else f"every {new_interval} weeks"
+    try:
+        await query.answer(f"Cleaning interval set to {label}!", show_alert=True)
+    except Exception:
+        pass
+
+    await _render_setup_card(query, context, dorm_id)
+
+def _build_setup_keyboard(
+    dorm_id: int,
+    join_url: str,
+    expected_members: Optional[int],
+    member_count: int,
+    team_size: int,
+    interval_weeks: int = 1,
+) -> InlineKeyboardMarkup:
+    b1_label = "✅ 1 Cleaner" if team_size == 1 else "1 Cleaner"
+    b2_label = "✅ 2 Cleaners" if team_size == 2 else "2 Cleaners"
+    b3_label = "✅ 3 Cleaners" if team_size == 3 else "3 Cleaners"
+    return InlineKeyboardMarkup([
+        [InlineKeyboardButton("➕ Tap to Join Dorm", url=join_url, style="primary")],
+        [InlineKeyboardButton(
+            f"👥 Expected roommates: {expected_members or 'Set count'}",
+            callback_data=f"setup_roster_{dorm_id}"
+        )],
+        [
+            InlineKeyboardButton(f"👥 Members ({member_count})", callback_data=f"setup_members_{dorm_id}"),
+            InlineKeyboardButton("⚙️ Settings", callback_data=f"setup_settings_{dorm_id}")
+        ],
+        [
+            InlineKeyboardButton(b1_label, callback_data=f"setteam_{dorm_id}_1", style="primary" if team_size == 1 else None),
+            InlineKeyboardButton(b2_label, callback_data=f"setteam_{dorm_id}_2", style="primary" if team_size == 2 else None),
+            InlineKeyboardButton(b3_label, callback_data=f"setteam_{dorm_id}_3", style="primary" if team_size == 3 else None),
+        ],
+        [
+            InlineKeyboardButton(f"{'✅ ' if interval_weeks == 1 else ''}Every 1 Wk", callback_data=f"setinterval_{dorm_id}_1", style="primary" if interval_weeks == 1 else None),
+            InlineKeyboardButton(f"{'✅ ' if interval_weeks == 2 else ''}Every 2 Wks", callback_data=f"setinterval_{dorm_id}_2", style="primary" if interval_weeks == 2 else None),
+            InlineKeyboardButton(f"{'✅ ' if interval_weeks == 3 else ''}Every 3 Wks", callback_data=f"setinterval_{dorm_id}_3", style="primary" if interval_weeks == 3 else None),
+            InlineKeyboardButton(f"{'✅ ' if interval_weeks == 4 else ''}Every 4 Wks", callback_data=f"setinterval_{dorm_id}_4", style="primary" if interval_weeks == 4 else None),
+        ],
+        [InlineKeyboardButton("🚀 Launch when roster is ready", callback_data=f"setup_launch_{dorm_id}", style="success")]
+    ])
+
 async def _render_setup_card(query, context, dorm_id: int) -> None:
     """Re-render the main setup card."""
     dorm = await db.get_dorm(dorm_id)
@@ -646,7 +705,9 @@ async def _render_setup_card(query, context, dorm_id: int) -> None:
 
     current_fine = dorm.get("fine_amount", 100)
     team_size = dorm.get("cleaners_per_week", 2)
-    fine_each = current_fine // team_size
+    interval_weeks = max(1, min(4, int(dorm.get("cycle_interval_weeks") or 1)))
+    interval_label = "Every week" if interval_weeks == 1 else f"Every {interval_weeks} weeks"
+    fine_share_label = f"{current_fine} ETB" if team_size == 1 else f"{current_fine // team_size} ETB each cleaner"
     expected_members = dorm.get("expected_members")
     connected_count, member_count, _, _ = await db.get_connection_status(dorm_id)
     roster_count = f"{connected_count}/{expected_members}" if expected_members else "not set"
@@ -654,33 +715,21 @@ async def _render_setup_card(query, context, dorm_id: int) -> None:
     setup_text = (
         f"🧼 **Dorm Inspector Setup: {dorm['dorm_name']}**\n\n"
         f"Admin: **{admin_name}**\n"
-        f"Cleaners: **{team_size} member{'s' if team_size > 1 else ''} per week**\n"
-        f"Fine: **{current_fine} ETB total** ({fine_each} ETB each cleaner)\n"
+        f"Cleaners: **{team_size} member{'s' if team_size > 1 else ''} per cycle**\n"
+        f"Interval: **{interval_label}**\n"
+        f"Fine: **{current_fine} ETB total** ({fine_share_label})\n"
         f"Connected roommates: **{roster_count}**\n"
         "Set the expected total (including the admin), then invite everyone to connect before launching:"
     )
 
-    b1_label = "✅ 1 Cleaner" if team_size == 1 else "1 Cleaner"
-    b2_label = "✅ 2 Cleaners" if team_size == 2 else "2 Cleaners"
-    b3_label = "✅ 3 Cleaners" if team_size == 3 else "3 Cleaners"
-
-    keyboard = InlineKeyboardMarkup([
-        [InlineKeyboardButton("➕ Tap to Join Dorm", url=join_url, style="primary")],
-        [InlineKeyboardButton(
-            f"👥 Expected roommates: {expected_members or 'Set count'}",
-            callback_data=f"setup_roster_{dorm_id}"
-        )],
-        [
-            InlineKeyboardButton(f"👥 Members ({member_count})", callback_data=f"setup_members_{dorm_id}"),
-            InlineKeyboardButton("⚙️ Settings", callback_data=f"setup_settings_{dorm_id}")
-        ],
-        [
-            InlineKeyboardButton(b1_label, callback_data=f"setteam_{dorm_id}_1", style="primary" if team_size == 1 else None),
-            InlineKeyboardButton(b2_label, callback_data=f"setteam_{dorm_id}_2", style="primary" if team_size == 2 else None),
-            InlineKeyboardButton(b3_label, callback_data=f"setteam_{dorm_id}_3", style="primary" if team_size == 3 else None),
-        ],
-        [InlineKeyboardButton("🚀 Launch when roster is ready", callback_data=f"setup_launch_{dorm_id}", style="success")]
-    ])
+    keyboard = _build_setup_keyboard(
+        dorm_id=dorm_id,
+        join_url=join_url,
+        expected_members=expected_members,
+        member_count=member_count,
+        team_size=team_size,
+        interval_weeks=interval_weeks,
+    )
 
     try:
         await query.edit_message_text(setup_text, reply_markup=keyboard, parse_mode=ParseMode.MARKDOWN)
@@ -783,18 +832,19 @@ async def setup_launch_callback(update: Update, context: ContextTypes.DEFAULT_TY
     except TelegramError:
         pass
 
-    # Build launch announcement text
+    interval_weeks = max(1, min(4, int(dorm.get("cycle_interval_weeks") or 1)))
+    cycle_word = "Week" if interval_weeks == 1 else "Cycle"
     pair_lines = []
     members_by_id = {m["user_id"]: m["name"] for m in members}
     for idx, team in enumerate(pairs, start=1):
         cleaner_uids = [uid for uid in team if uid]
         cnames = [members_by_id.get(uid, f"ID {uid}") for uid in cleaner_uids]
         if len(cnames) == 1:
-            pair_lines.append(f"• **Week {idx}:** {cnames[0]}")
+            pair_lines.append(f"• **{cycle_word} {idx}:** {cnames[0]}")
         elif len(cnames) == 2:
-            pair_lines.append(f"• **Week {idx}:** {cnames[0]} & {cnames[1]}")
+            pair_lines.append(f"• **{cycle_word} {idx}:** {cnames[0]} & {cnames[1]}")
         else:
-            pair_lines.append(f"• **Week {idx}:** {', '.join(cnames[:-1])} & {cnames[-1]}")
+            pair_lines.append(f"• **{cycle_word} {idx}:** {', '.join(cnames[:-1])} & {cnames[-1]}")
 
     code = (dorm.get("dorm_code") or "").strip()
     dash_url = config.get_dorm_dashboard_url(code)
@@ -803,16 +853,17 @@ async def setup_launch_callback(update: Update, context: ContextTypes.DEFAULT_TY
         if dash_url
         else "⚠️ Dashboard link unavailable: this dorm has no unique code assigned."
     )
+    interval_note = "Every week" if interval_weeks == 1 else f"Every {interval_weeks} weeks"
 
     launch_msg = (
         f"🎉 **{dorm['dorm_name']} is now ACTIVE!**\n\n"
         f"🔑 Dorm Code: `{code or 'Unavailable'}`\n"
         f"{dashboard_line}\n\n"
         f"Total Roommates: **{len(members)}**\n"
-        f"Cleaners: **{team_size} per week**\n"
+        f"Cleaners: **{team_size} per {'week' if interval_weeks == 1 else 'cycle'}** ({interval_note})\n"
         f"Rotation starts: **Monday, {start_monday.strftime('%b %d')}**\n\n"
         "**Cleaning Schedule:**\n" + "\n".join(pair_lines) + "\n\n"
-        "Duty will be announced automatically every Monday at 08:00 AM.\n"
+        "Duty will be announced automatically on cycle Mondays at 08:00 AM.\n"
         "Use /status anytime to check the schedule!"
     )
 
@@ -911,6 +962,7 @@ def register_setup_handlers(application: Application) -> None:
     application.add_handler(CallbackQueryHandler(setup_settings_callback, pattern=r"^setup_settings_"))
     application.add_handler(CallbackQueryHandler(setfine_callback, pattern=r"^setfine_"))
     application.add_handler(CallbackQueryHandler(setteam_callback, pattern=r"^setteam_"))
+    application.add_handler(CallbackQueryHandler(setinterval_callback, pattern=r"^setinterval_"))
     application.add_handler(CallbackQueryHandler(setup_back_callback, pattern=r"^setup_back_"))
     application.add_handler(CallbackQueryHandler(setup_launch_callback, pattern=r"^setup_launch_"))
     application.add_handler(MessageHandler(filters.StatusUpdate.NEW_CHAT_MEMBERS, new_chat_members_handler))

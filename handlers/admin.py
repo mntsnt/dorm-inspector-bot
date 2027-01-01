@@ -5,11 +5,11 @@ Strictly restricted to the dorm admin or system ADMIN_ID.
 """
 
 import logging
-from typing import Optional
+from typing import Any, Dict, List, Optional, Tuple
 
-from telegram import Update
+from telegram import InlineKeyboardButton, InlineKeyboardMarkup, Update
 from telegram.constants import ParseMode
-from telegram.ext import Application, CommandHandler, ContextTypes
+from telegram.ext import Application, CallbackQueryHandler, CommandHandler, ContextTypes
 
 import config
 import db
@@ -524,6 +524,284 @@ async def set_approver_command(update: Update, context: ContextTypes.DEFAULT_TYP
         parse_mode=ParseMode.MARKDOWN,
     )
 
+
+async def _apply_dorm_interval_change(dorm: Dict[str, Any], new_interval: int) -> Tuple[bool, str]:
+    """Update dorm cleaning interval (1-4 weeks) cleanly without disrupting active/past cycles."""
+    dorm_id = dorm["dorm_id"]
+    interval = max(1, min(4, int(new_interval)))
+    old_interval = max(1, min(4, int(dorm.get("cycle_interval_weeks") or 1)))
+    label = "every week" if interval == 1 else f"every {interval} weeks"
+
+    pairs = await db.get_dorm_pairs(dorm_id)
+    members = await db.get_dorm_members(dorm_id)
+    members_by_id = {m["user_id"]: m["name"] for m in members}
+    if dorm.get("status") != "active" or not pairs or not await db.dorm_has_history(dorm_id):
+        await db.set_dorm_interval(dorm_id, interval, clear_anchor=True)
+        return True, f"✅ Cleaning interval updated to **{label}**."
+
+    from scheduler import get_dorm_week_info
+    today = config.get_current_date()
+    cur_info = get_dorm_week_info(dorm, pairs, members_by_id, today)
+    if not cur_info or cur_info.week_number < 1:
+        await db.set_dorm_interval(dorm_id, interval, clear_anchor=True)
+        return True, f"✅ Cleaning interval updated to **{label}**."
+
+    cur_week_record = await db.get_week(cur_info.week_start, dorm_id=dorm_id)
+    from datetime import timedelta
+    if cur_week_record:
+        anchor_monday = cur_info.monday_date + timedelta(weeks=old_interval)
+        anchor_cycle = cur_info.week_number + 1
+        cur_pair_idx = 0
+        for idx, p in enumerate(pairs):
+            if p["cleaner1_id"] == cur_info.cleaner1_id and p.get("cleaner2_id", 0) == cur_info.cleaner2_id:
+                cur_pair_idx = idx
+                break
+        anchor_pair_idx = (cur_pair_idx + 1) % len(pairs)
+        note = (
+            f"Current cycle finishes **{cur_info.friday_date.strftime('%b %d')}**; "
+            f"starting **{anchor_monday.strftime('%b %d')}**, cleaning runs **{label}**."
+        )
+    else:
+        anchor_monday = cur_info.monday_date
+        anchor_cycle = cur_info.week_number
+        cur_pair_idx = 0
+        for idx, p in enumerate(pairs):
+            if p["cleaner1_id"] == cur_info.cleaner1_id and p.get("cleaner2_id", 0) == cur_info.cleaner2_id:
+                cur_pair_idx = idx
+                break
+        anchor_pair_idx = cur_pair_idx
+        note = f"Effective starting **{anchor_monday.strftime('%b %d')}**, cleaning runs **{label}**."
+
+    await db.set_dorm_interval(
+        dorm_id,
+        interval,
+        anchor_payload={
+            "anchor_monday": anchor_monday.strftime("%Y-%m-%d"),
+            "anchor_cycle": anchor_cycle,
+            "anchor_pair_idx": anchor_pair_idx,
+        },
+    )
+    return True, f"✅ Cleaning interval updated to **{label}**.\n{note}"
+
+
+async def set_interval_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    """Admin command (/setinterval [1-4]) to choose cleaning cadence (every 1-4 weeks)."""
+    user = update.effective_user
+    chat = update.effective_chat
+    msg = update.effective_message
+    if not user or not chat or not msg:
+        return
+
+    target_dorm_id: Optional[int] = None
+    if chat.type in ("group", "supergroup"):
+        target_dorm_id = chat.id
+    else:
+        user_dorms = await db.get_user_dorms(user.id)
+        admin_dorms = [d for d in user_dorms if d.get("user_is_admin") == 1 or d.get("admin_id") == user.id]
+        if admin_dorms:
+            target_dorm_id = admin_dorms[0]["dorm_id"]
+        elif user.id == getattr(config, "ADMIN_ID", 0):
+            target_dorm_id = getattr(config, "GROUP_ID", 0) or getattr(config, "DEFAULT_GROUP_ID", -1002378440774)
+
+    if not target_dorm_id:
+        await msg.reply_text("Run `/setinterval` inside your dorm group or from the dorm admin DM.", parse_mode=ParseMode.MARKDOWN)
+        return
+
+    dorm = await db.get_dorm(target_dorm_id)
+    if not dorm or not _is_dorm_admin(user.id, dorm, target_dorm_id):
+        await msg.reply_text("Only the dorm admin can change the cleaning interval.")
+        return
+
+    if context.args and len(context.args) >= 1:
+        raw_val = context.args[0].strip().lower().rstrip("wks").rstrip("w")
+        try:
+            new_interval = int(raw_val)
+        except ValueError:
+            await msg.reply_text("Usage: `/setinterval <1|2|3|4>` (weeks between cleaning cycles).", parse_mode=ParseMode.MARKDOWN)
+            return
+        if new_interval not in (1, 2, 3, 4):
+            await msg.reply_text("Interval must be `1`, `2`, `3`, or `4` weeks.", parse_mode=ParseMode.MARKDOWN)
+            return
+        _, reply = await _apply_dorm_interval_change(dorm, new_interval)
+        await msg.reply_text(reply, parse_mode=ParseMode.MARKDOWN)
+        return
+
+    cur = max(1, min(4, int(dorm.get("cycle_interval_weeks") or 1)))
+    cur_label = "Every 1 week" if cur == 1 else f"Every {cur} weeks"
+    kb = InlineKeyboardMarkup([
+        [
+            InlineKeyboardButton(f"{'✅ ' if cur == 1 else ''}Every 1 Wk", callback_data=f"adm_interval_{dorm['dorm_id']}_1", style="primary" if cur == 1 else None),
+            InlineKeyboardButton(f"{'✅ ' if cur == 2 else ''}Every 2 Wks", callback_data=f"adm_interval_{dorm['dorm_id']}_2", style="primary" if cur == 2 else None),
+        ],
+        [
+            InlineKeyboardButton(f"{'✅ ' if cur == 3 else ''}Every 3 Wks", callback_data=f"adm_interval_{dorm['dorm_id']}_3", style="primary" if cur == 3 else None),
+            InlineKeyboardButton(f"{'✅ ' if cur == 4 else ''}Every 4 Wks", callback_data=f"adm_interval_{dorm['dorm_id']}_4", style="primary" if cur == 4 else None),
+        ],
+    ])
+    await msg.reply_text(
+        f"🗓️ **Cleaning Interval for {dorm['dorm_name']}**\n\n"
+        f"Current setting: **{cur_label}**\n"
+        "Tap below to choose how often cleaning rotates (without breaking existing history):",
+        reply_markup=kb,
+        parse_mode=ParseMode.MARKDOWN,
+    )
+
+
+async def admin_interval_callback(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    """Handle interactive /setinterval inline button clicks."""
+    query = update.callback_query
+    if not query or not query.data:
+        return
+    user = query.from_user
+    parts = query.data.split("_")
+    # adm_interval_{dorm_id}_{1|2|3|4}
+    if len(parts) < 4:
+        await query.answer("Invalid interval reference.", show_alert=True)
+        return
+    try:
+        dorm_id = int(parts[2])
+        new_interval = int(parts[3])
+    except ValueError:
+        await query.answer("Invalid interval value.", show_alert=True)
+        return
+
+    dorm = await db.get_dorm(dorm_id)
+    if not dorm or not _is_dorm_admin(user.id, dorm, dorm_id):
+        await query.answer("Only the dorm admin can change the cleaning interval.", show_alert=True)
+        return
+    if new_interval not in (1, 2, 3, 4):
+        await query.answer("Interval must be between 1 and 4 weeks.", show_alert=True)
+        return
+
+    try:
+        await query.answer()
+    except Exception:
+        pass
+
+    _, reply = await _apply_dorm_interval_change(dorm, new_interval)
+    await query.edit_message_text(reply, parse_mode=ParseMode.MARKDOWN)
+
+
+def _format_pairs_summary(pairs: List[Tuple[int, int, int]], members_by_id: Dict[int, str], interval_weeks: int = 1) -> str:
+    word = "Week" if interval_weeks == 1 else "Cycle"
+    lines = []
+    for idx, team in enumerate(pairs, start=1):
+        names = [members_by_id.get(uid, f"ID {uid}") for uid in team if uid]
+        if not names:
+            continue
+        disp = names[0] if len(names) == 1 else (" & ".join(names) if len(names) == 2 else f"{', '.join(names[:-1])} & {names[-1]}")
+        lines.append(f"• **{word} {idx}:** {disp}")
+    return "\n".join(lines)
+
+
+async def invite_member_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    """Admin command (/invite or /addmember) to add a new roommate even after rotation has started."""
+    user = update.effective_user
+    chat = update.effective_chat
+    msg = update.effective_message
+    if not user or not chat or not msg:
+        return
+
+    target_dorm_id: Optional[int] = None
+    if chat.type in ("group", "supergroup"):
+        target_dorm_id = chat.id
+    else:
+        user_dorms = await db.get_user_dorms(user.id)
+        admin_dorms = [d for d in user_dorms if d.get("user_is_admin") == 1 or d.get("admin_id") == user.id]
+        if admin_dorms:
+            target_dorm_id = admin_dorms[0]["dorm_id"]
+        elif user.id == getattr(config, "ADMIN_ID", 0):
+            target_dorm_id = getattr(config, "GROUP_ID", 0) or getattr(config, "DEFAULT_GROUP_ID", -1002378440774)
+
+    if not target_dorm_id:
+        await msg.reply_text("Run `/invite` or `/addmember` inside your dorm group or from the dorm admin DM.", parse_mode=ParseMode.MARKDOWN)
+        return
+
+    dorm = await db.get_dorm(target_dorm_id)
+    if not dorm or not _is_dorm_admin(user.id, dorm, target_dorm_id):
+        await msg.reply_text("Only the dorm admin can add new roommates or open registration.")
+        return
+
+    bot_info = await context.bot.get_me()
+    bot_username = bot_info.username or "DormInspectorBot"
+    join_url = f"https://t.me/{bot_username}?start=join_{abs(dorm['dorm_id'])}"
+
+    # If the admin replied directly to a new roommate's message in the group chat, add & rebalance immediately
+    reply_msg = getattr(msg, "reply_to_message", None)
+    reply_user = getattr(reply_msg, "from_user", None) if reply_msg else None
+    if chat.type in ("group", "supergroup") and reply_user and not getattr(reply_user, "is_bot", False):
+        existing = await db.get_dorm_member(dorm["dorm_id"], reply_user.id)
+        if existing:
+            await msg.reply_text(f"**{existing['name']}** is already a member of **{dorm['dorm_name']}**.", parse_mode=ParseMode.MARKDOWN)
+            return
+        member_name = reply_user.first_name or reply_user.username or f"User {reply_user.id}"
+        ok, err_msg = await db.add_dorm_member(
+            dorm_id=dorm["dorm_id"],
+            user_id=reply_user.id,
+            name=member_name,
+            username=reply_user.username,
+            is_admin=0,
+        )
+        if not ok:
+            await msg.reply_text(f"⚠️ Could not add **{member_name}**: {err_msg}", parse_mode=ParseMode.MARKDOWN)
+            return
+
+        new_pairs = await db.rebalance_dorm_pairs_for_new_member(dorm["dorm_id"], reply_user.id)
+        members = await db.get_dorm_members(dorm["dorm_id"])
+        members_by_id = {m["user_id"]: m["name"] for m in members}
+        summary = _format_pairs_summary(new_pairs, members_by_id, int(dorm.get("cycle_interval_weeks") or 1))
+        kb = InlineKeyboardMarkup([[InlineKeyboardButton("➕ Connect Bot in DM", url=join_url, style="primary")]])
+        await msg.reply_text(
+            f"✅ Added **{member_name}** to **{dorm['dorm_name']}** and updated the cleaning rotation!\n\n"
+            f"{summary}\n\n"
+            f"**{member_name}**, tap below to connect your private DM for duty notifications.",
+            reply_markup=kb,
+            parse_mode=ParseMode.MARKDOWN,
+        )
+        return
+
+    # Otherwise open a 24-hour late-join invite link and provide Close button
+    await db.open_dorm_late_join(dorm["dorm_id"], hours=24)
+    kb = InlineKeyboardMarkup([
+        [InlineKeyboardButton("➕ Tap to Join Dorm", url=join_url, style="primary")],
+        [InlineKeyboardButton("🔒 Close Registration", callback_data=f"close_invite_{dorm['dorm_id']}", style="danger")],
+    ])
+    await msg.reply_text(
+        f"👥 **Add New Roommate to {dorm['dorm_name']}**\n\n"
+        "Registration is open for the next **24 hours**.\n"
+        "Ask the new roommate to tap **Tap to Join Dorm** below—they will be linked cleanly and slotted into the upcoming rotation without disturbing current/past cycles.",
+        reply_markup=kb,
+        parse_mode=ParseMode.MARKDOWN,
+    )
+
+
+async def close_invite_callback(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    """Close late-join registration for an active dorm."""
+    query = update.callback_query
+    if not query or not query.data:
+        return
+    try:
+        dorm_id = int(query.data.rsplit("_", 1)[1])
+    except (ValueError, IndexError):
+        await query.answer("Invalid dorm reference.", show_alert=True)
+        return
+
+    dorm = await db.get_dorm(dorm_id)
+    if not dorm or not _is_dorm_admin(query.from_user.id, dorm, dorm_id):
+        await query.answer("Only the dorm admin can close registration.", show_alert=True)
+        return
+
+    await db.close_dorm_late_join(dorm_id)
+    try:
+        await query.answer("Registration closed.")
+    except Exception:
+        pass
+    await query.edit_message_text(
+        f"🔒 Registration for **{dorm['dorm_name']}** is now closed. Use `/invite` anytime to open it again.",
+        parse_mode=ParseMode.MARKDOWN,
+    )
+
+
 def register_admin_handlers(application: Application) -> None:
     """Attach admin command handlers."""
     application.add_handler(CommandHandler("markpaid", markpaid_command))
@@ -531,6 +809,14 @@ def register_admin_handlers(application: Application) -> None:
     application.add_handler(CommandHandler("pay", markpaid_command))
     application.add_handler(CommandHandler("setid", setid_command))
     application.add_handler(CommandHandler("setapprover", set_approver_command))
+    application.add_handler(CommandHandler("setinterval", set_interval_command))
+    application.add_handler(CommandHandler("set_interval", set_interval_command))
+    application.add_handler(CommandHandler("interval", set_interval_command))
+    application.add_handler(CommandHandler("invite", invite_member_command))
+    application.add_handler(CommandHandler("addmember", invite_member_command))
+    application.add_handler(CommandHandler("add_member", invite_member_command))
+    application.add_handler(CallbackQueryHandler(admin_interval_callback, pattern=r"^adm_interval_"))
+    application.add_handler(CallbackQueryHandler(close_invite_callback, pattern=r"^close_invite_"))
     application.add_handler(CommandHandler("testgroup", testgroup_command))
     application.add_handler(CommandHandler("announce", announce_command))
     application.add_handler(CommandHandler("postannouncement", announce_command))

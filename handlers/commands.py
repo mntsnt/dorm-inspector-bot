@@ -336,10 +336,13 @@ async def get_dorm_main_menu_text(
         )
 
     dorm_id = dorm["dorm_id"]
-    from scheduler import get_dorm_week_info
+    from scheduler import get_dorm_week_info, get_effective_cleaners
     pairs = await db.get_dorm_pairs(dorm_id)
     members = await db.get_dorm_members(dorm_id)
     members_by_id = {m["user_id"]: m["name"] for m in members}
+    interval_weeks = max(1, min(4, int(dorm.get("cycle_interval_weeks") or 1)))
+    unit_title = "Cycle" if interval_weeks > 1 else "Week"
+    unit_lower = "cycle" if interval_weeks > 1 else "week"
 
     current_date = config.get_current_date()
     week_info = get_dorm_week_info(dorm, pairs, members_by_id, target_date=current_date)
@@ -353,35 +356,40 @@ async def get_dorm_main_menu_text(
 
     if week_info.week_number < 1:
         first_cleaner_ids = [
-            pairs[0].get("cleaner1_id"),
-            pairs[0].get("cleaner2_id"),
-            pairs[0].get("cleaner3_id"),
+            cid for cid in (
+                pairs[0].get("cleaner1_id"),
+                pairs[0].get("cleaner2_id"),
+                pairs[0].get("cleaner3_id"),
+            )
+            if cid
         ]
         first_cleaners = " & ".join(
             members_by_id.get(cleaner_id, f"ID {cleaner_id}")
-            for cleaner_id in first_cleaner_ids if cleaner_id
+            for cleaner_id in first_cleaner_ids
         ) or "No cleaner assigned"
+        first_label = "First cleaner" if len(first_cleaner_ids) == 1 else "First cleaners"
         start_date_str = dorm.get("start_date") or getattr(config, "START_DATE_STR", "2026-11-23")
         return (
             f"{dorm_prefix}Hi **{member_name}**!\n\n"
-            f"Week 1 starts: Monday, {start_date_str}\n"
-            f"First cleaners: **{first_cleaners}**{status_suffix}\n\n"
+            f"{unit_title} 1 starts: Monday, {start_date_str}\n"
+            f"{first_label}: **{first_cleaners}**{status_suffix}\n\n"
             "Use the buttons below to check duty, fines, or rules."
         )
     else:
-        from scheduler import get_effective_cleaners
         week_record = await db.get_week(week_info.week_start, dorm_id=dorm_id)
-        _, _, cleaner_display, _ = get_effective_cleaners(week_info, week_record, members_by_id)
+        eff_ids, _, cleaner_display, _ = get_effective_cleaners(week_info, week_record, members_by_id)
+        is_solo = (len(eff_ids) == 1) or int(dorm.get("cleaners_per_week") or 2) == 1
+        role_word = "cleaner" if is_solo else "cleaners"
         is_completed_duty = bool(week_record and (week_record.get("final_status") == "completed" or week_record.get("photo_status") == "approved"))
         if is_completed_duty:
             action_text = "check duty, fines, or schedule"
-            status_note = " (✅ Cleaned & Approved - done for the week!)"
+            status_note = f" (✅ Cleaned & Approved - done for the {unit_lower}!)"
         else:
             action_text = "submit cleaning" if is_cleaner else "check duty, fines, or schedule"
             status_note = ""
         return (
             f"{dorm_prefix}Hi **{member_name}**!\n\n"
-            f"Week {week_info.week_number} cleaners: **{cleaner_display}**{status_note}{status_suffix}\n\n"
+            f"{unit_title} {week_info.week_number} {role_word}: **{cleaner_display}**{status_note}{status_suffix}\n\n"
             f"Use the buttons below to {action_text}."
         )
 
@@ -472,21 +480,43 @@ async def get_status_content(user_id: Optional[int] = None, dorm_id: Optional[in
     if not week_info or week_info.week_number < 1:
         start_date = dorm.get("start_date", "Soon")
         first_cleaners = "Schedule not configured"
+        interval_weeks = max(1, min(4, int(dorm.get("cycle_interval_weeks") or 1)))
+        unit_title = "Cycle" if interval_weeks > 1 else "Week"
+        first_ids = []
         if pairs:
-            c1 = members_by_id.get(pairs[0]["cleaner1_id"], f"ID {pairs[0]['cleaner1_id']}")
-            c2 = members_by_id.get(pairs[0]["cleaner2_id"], f"ID {pairs[0]['cleaner2_id']}")
-            first_cleaners = f"**{c1}** & **{c2}**"
+            first_ids = [
+                cid for cid in (
+                    pairs[0].get("cleaner1_id"),
+                    pairs[0].get("cleaner2_id"),
+                    pairs[0].get("cleaner3_id"),
+                )
+                if cid
+            ]
+            first_cleaners = " & ".join(
+                f"**{members_by_id.get(cid, f'ID {cid}')}**" for cid in first_ids
+            ) or "Not yet assigned"
+        first_label = "First cleaner" if len(first_ids) == 1 else "First cleaners"
         msg = (
             f"Cleaning has not started yet for **{dorm['dorm_name']}**.\n"
             f"🔑 **Dorm Code:** `{dorm_code or 'Unavailable'}`\n\n"
-            f"Starts: {start_date}\n"
-            f"First cleaners: {first_cleaners}"
+            f"Starts: {start_date} ({unit_title} every {interval_weeks} week{'s' if interval_weeks > 1 else ''})\n"
+            f"{first_label}: {first_cleaners}"
         )
         return msg, keyboard
 
     if not week_record:
         week_record = await db.get_week(week_info.week_start, dorm_id=resolved_id)
-    _, _, cleaner_display, _ = get_effective_cleaners(week_info, week_record, members_by_id)
+    eff_ids, _, cleaner_display, _ = get_effective_cleaners(week_info, week_record, members_by_id)
+    interval_weeks = max(1, min(4, int(dorm.get("cycle_interval_weeks") or getattr(week_info, "interval_weeks", 1) or 1)))
+    is_solo = (len(eff_ids) == 1) or int(dorm.get("cleaners_per_week") or 2) == 1
+    unit_title = "Cycle" if interval_weeks > 1 else "Week"
+    unit_lower = "cycle" if interval_weeks > 1 else "week"
+    cleaner_label = "Cleaner" if is_solo else "Cleaners"
+    deadline_str = (
+        f"Friday {week_info.friday_date.strftime('%b %d')} 8:00 PM"
+        if interval_weeks > 1
+        else "Friday 8:00 PM"
+    )
 
     if week_record and week_record.get("approver_id"):
         approver_name = members_by_id.get(week_record["approver_id"], f"ID {week_record['approver_id']}")
@@ -494,7 +524,7 @@ async def get_status_content(user_id: Optional[int] = None, dorm_id: Optional[in
         approver_name = "Not yet assigned"
 
     if not week_record:
-        duty_state = "In progress (deadline Friday 8:00 PM)."
+        duty_state = f"In progress (deadline {deadline_str})."
     else:
         final_status = week_record.get("final_status", "pending")
         photo_status = week_record.get("photo_status", "none")
@@ -512,9 +542,10 @@ async def get_status_content(user_id: Optional[int] = None, dorm_id: Optional[in
         if final_status == "completed":
             when = f" at {cleaned_at}" if cleaned_at else ""
             bonus_text = f" +{bonus} early-cleaning bonus tokens." if bonus else ""
-            duty_state = f"Cleaned{when} and approved{rating_suffix}.{bonus_text} Done for the week! No fines."
+            duty_state = f"Cleaned{when} and approved{rating_suffix}.{bonus_text} Done for the {unit_lower}! No fines."
         elif final_status == "fined":
-            duty_state = f"Not cleaned. Fined {fine_amount} ETB total."
+            fine_suffix = "ETB." if is_solo else "ETB total."
+            duty_state = f"Not cleaned. Fined {fine_amount} {fine_suffix}"
         elif photo_status == "approved":
             when = f" at {cleaned_at}" if cleaned_at else ""
             duty_state = f"Cleaned{when}; photo approved."
@@ -526,17 +557,19 @@ async def get_status_content(user_id: Optional[int] = None, dorm_id: Optional[in
             duty_state = f"Photo rejected. Clean again{when} and send a new photo."
         elif week_record.get("done_reported"):
             when = f" at {cleaned_at}" if cleaned_at else ""
-            duty_state = f"Cleaners reported the room cleaned{when}. Waiting for photo."
+            subject = "Cleaner" if is_solo else "Cleaners"
+            duty_state = f"{subject} reported the room cleaned{when}. Waiting for photo."
         elif check_sent:
-            duty_state = f"Friday check in progress. Waiting for {approver_name}."
+            check_label = f"End-of-{unit_lower}" if interval_weeks > 1 else "Friday"
+            duty_state = f"{check_label} check in progress. Waiting for {approver_name}."
         else:
-            duty_state = "In progress (deadline Friday 8:00 PM)."
+            duty_state = f"In progress (deadline {deadline_str})."
 
     msg = (
-        f"**{dorm['dorm_name']}** — Week #{week_info.week_number} "
+        f"**{dorm['dorm_name']}** — {unit_title} #{week_info.week_number} "
         f"({week_info.monday_date.strftime('%b %d')} – {week_info.friday_date.strftime('%b %d')})\n"
         f"🔑 **Dorm Code:** `{dorm_code or 'Unavailable'}`\n\n"
-        f"Cleaners: **{cleaner_display}**\n"
+        f"{cleaner_label}: **{cleaner_display}**\n"
         f"Approver: **{approver_name}**\n"
         f"Status: {duty_state}"
     )
@@ -583,23 +616,29 @@ async def get_schedule_content(dorm_id: Optional[int] = None, user_id: Optional[
     except Exception:
         start_date_obj = getattr(config, "START_BASE_MONDAY", date(2026, 11, 23))
     start_base_monday = config.get_monday_of_week(start_date_obj)
-    base_monday = max(current_monday, start_base_monday)
+    interval_weeks = max(1, min(4, int(dorm.get("cycle_interval_weeks") or 1)))
+    cur_info = get_dorm_week_info(dorm, pairs, members_by_id, target_date=today)
+    anchor_monday = cur_info.monday_date if (cur_info and cur_info.week_number >= 1) else current_monday
+    base_monday = max(anchor_monday, start_base_monday)
 
-    lines = [f"**{dorm['dorm_name']}** — Next 4 Weeks:\n"]
+    title_suffix = f"Next 4 Cycles (every {interval_weeks} weeks)" if interval_weeks > 1 else "Next 4 Weeks"
+    unit_title = "Cycle" if interval_weeks > 1 else "Week"
+    lines = [f"**{dorm['dorm_name']}** — {title_suffix}:\n"]
     for i in range(4):
-        target_monday = base_monday + timedelta(weeks=i)
+        target_monday = base_monday + timedelta(weeks=i * interval_weeks)
         w = get_dorm_week_info(dorm, pairs, members_by_id, target_date=target_monday)
         if w:
-            week_rec = await db.get_week(w.week_start, dorm_id=resolved_id) if target_monday == current_monday else None
+            is_current_cycle = bool(cur_info and cur_info.week_number >= 1 and w.week_start == cur_info.week_start)
+            week_rec = await db.get_week(w.week_start, dorm_id=resolved_id) if is_current_cycle else None
             _, _, disp, _ = get_effective_cleaners(w, week_rec, members_by_id)
-            if target_monday == current_monday:
-                tag = " (This Week)"
-            elif (target_monday - today).days <= 7 and target_monday > current_monday:
+            if is_current_cycle:
+                tag = " (This Cycle)" if interval_weeks > 1 else " (This Week)"
+            elif i == 1 or (i == 0 and target_monday > current_monday and (target_monday - today).days <= interval_weeks * 7):
                 tag = " (Upcoming)"
             else:
                 tag = ""
             date_str = f"{w.monday_date.strftime('%b %d')} – {w.friday_date.strftime('%b %d')}"
-            lines.append(f"• Week {w.week_number} ({date_str}){tag}: {disp}")
+            lines.append(f"• {unit_title} {w.week_number} ({date_str}){tag}: {disp}")
 
     return "\n".join(lines), keyboard
 
@@ -720,7 +759,7 @@ def get_help_content() -> Tuple[str, InlineKeyboardMarkup]:
     )
     return help_text, keyboard
 
-async def get_done_content(user_id: int, dorm_id: Optional[int] = None) -> Tuple[str, InlineKeyboardMarkup]:
+async def get_done_content(user_id: int, dorm_id: Optional[int] = None, is_solo: bool = False) -> Tuple[str, InlineKeyboardMarkup]:
     """Generate cleaning submission instruction text."""
     keyboard = InlineKeyboardMarkup([[
         InlineKeyboardButton("📋 Status", callback_data="menu_status"),
@@ -728,10 +767,17 @@ async def get_done_content(user_id: int, dorm_id: Optional[int] = None) -> Tuple
         InlineKeyboardButton("🏠 Menu", callback_data="menu_home"),
     ]])
 
+    if is_solo:
+        step1 = "1. Clean the dorm room."
+        step2 = "2. Send /done or click 'I cleaned' in the cycle announcement."
+    else:
+        step1 = "1. Clean the dorm room with your partner."
+        step2 = "2. Send /done or click 'We cleaned' in the cycle announcement."
+
     msg = (
         "To submit cleaning duty:\n\n"
-        "1. Clean the dorm room with your partner.\n"
-        "2. Send /done or click 'We cleaned' in the Monday announcement.\n"
+        f"{step1}\n"
+        f"{step2}\n"
         "3. Send a photo of the cleaned room directly in this chat.\n"
         "4. The approver will review and confirm!"
     )
@@ -788,9 +834,33 @@ async def start_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -> N
     if not user or not chat:
         return
 
-    # Check for deep-link parameter: /start join_<param>
+    # Check for deep-link parameter: /start join_<param> or /start submit
     if context.args and len(context.args) > 0:
         arg = context.args[0]
+        if arg == "submit" and chat.type == "private":
+            target_dorm = await _resolve_user_dorm(user.id)
+            if not target_dorm:
+                await reject_non_member(update)
+                return
+            is_cleaner, role_code, cleaners_str = await get_user_week_role(user.id, dorm_id=target_dorm["dorm_id"])
+            if not is_cleaner:
+                if role_code == "CLEANER_DONE":
+                    await update.effective_message.reply_text("✅ This cycle's cleaning has already been approved!")
+                elif role_code == "NOT_STARTED":
+                    await update.effective_message.reply_text("⏳ Your dorm cleaning schedule hasn't started yet.")
+                else:
+                    is_solo = int(target_dorm.get("cleaners_per_week") or 2) == 1 or (cleaners_str and "&" not in cleaners_str and "," not in cleaners_str)
+                    label = "cleaner is" if is_solo else "cleaners are"
+                    note = f" Current {label} **{cleaners_str}**." if cleaners_str else ""
+                    await update.effective_message.reply_text(
+                        f"ℹ️ You are not on cleaning duty right now.{note}",
+                        parse_mode=ParseMode.MARKDOWN
+                    )
+                return
+            from handlers.cleaning import handle_cleaner_done
+            await handle_cleaner_done(update, context, user.id, dorm_id=target_dorm["dorm_id"])
+            return
+
         if arg.startswith("join_"):
             param = arg.replace("join_", "")
             # Telegram supergroups have negative IDs, encoded as abs(group_id)
@@ -809,17 +879,23 @@ async def start_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -> N
 
             if dorm:
                 existing_member = await db.get_dorm_member(dorm["dorm_id"], user.id)
+                late_join_open = (
+                    await db.is_dorm_late_join_open(dorm["dorm_id"])
+                    if (dorm.get("status") == "active" and not existing_member)
+                    else False
+                )
                 if (
                     dorm.get("status") not in ("setup", "active")
                     or (
                         dorm.get("status") == "active"
                         and dorm.get("expected_members")
                         and not existing_member
+                        and not late_join_open
                     )
                 ):
                     await update.effective_message.reply_text(
                         f"Registration for {dorm['dorm_name']} is closed. "
-                        "Contact the dorm admin if you need help."
+                        "Contact the dorm admin if you need them to open /invite."
                     )
                     return
 
@@ -854,8 +930,23 @@ async def start_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -> N
                 )
                 logger.info("User %s (%s) joined dorm %s via deep-link", member_name, user.id, dorm["dorm_id"])
 
+                if not existing_member and dorm.get("status") == "active":
+                    try:
+                        await db.rebalance_dorm_pairs_for_new_member(dorm["dorm_id"], user.id)
+                        await context.bot.send_message(
+                            chat_id=dorm["dorm_id"],
+                            message_thread_id=dorm.get("topic_id") or None,
+                            text=(
+                                f"👋 **{member_name}** joined **{dorm['dorm_name']}**!\n"
+                                "Upcoming rotation slots have been updated automatically without altering past or active cycles, tokens, or fines."
+                            ),
+                            parse_mode=ParseMode.MARKDOWN,
+                        )
+                    except Exception as e:
+                        logger.warning("Could not rebalance or announce late join for dorm %s: %s", dorm["dorm_id"], e)
+
                 has_history = await db.dorm_has_history(dorm["dorm_id"])
-                if not existing_member and not has_history:
+                if not existing_member and not has_history and dorm.get("status") != "active":
                     connected_count, member_count, _, _ = await db.get_connection_status(dorm["dorm_id"])
                     expected_members = dorm.get("expected_members")
                     if expected_members and dorm.get("status") == "setup":
@@ -1093,6 +1184,47 @@ async def start_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -> N
             await update.effective_message.reply_text(name_prompt, parse_mode=ParseMode.MARKDOWN)
         else:
             context.user_data.pop("awaiting_name", None)
+
+        # If this user is the assigned approver for an active cycle with a pending submitted photo,
+        # deliver the review card in DM so they can tap Approve/Reject immediately.
+        try:
+            if target_dorm and target_dorm.get("status") == "active":
+                pairs = await db.get_dorm_pairs(dorm_id)
+                members = await db.get_dorm_members(dorm_id)
+                members_by_id = {m["user_id"]: m["name"] for m in members}
+                from scheduler import get_dorm_week_info, get_effective_cleaners
+                wk_info = get_dorm_week_info(target_dorm, pairs, members_by_id)
+                if wk_info and wk_info.week_number >= 1:
+                    wk_rec = await db.get_week(wk_info.week_start, dorm_id=dorm_id)
+                    if (
+                        wk_rec
+                        and wk_rec.get("approver_id") == user.id
+                        and wk_rec.get("final_status") == "pending"
+                        and wk_rec.get("photo_status") == "submitted"
+                        and wk_rec.get("photo_file_id")
+                    ):
+                        _, _, cleaners_disp, _ = get_effective_cleaners(wk_info, wk_rec, members_by_id)
+                        from handlers.cleaning import _send_review_media_to_approver
+                        review_kb = InlineKeyboardMarkup([[
+                            InlineKeyboardButton("⭐ Approve & Rate", callback_data=f"approve_{dorm_id}_{wk_info.week_start}", style="success"),
+                            InlineKeyboardButton("❌ Reject", callback_data=f"reject_{dorm_id}_{wk_info.week_start}", style="danger"),
+                        ]])
+                        unit_title = "Cycle" if int(target_dorm.get("cycle_interval_weeks") or 1) > 1 else "Week"
+                        review_caption = (
+                            f"📸 **Pending Inspection Review — {target_dorm['dorm_name']}**\n\n"
+                            f"{unit_title} {wk_info.week_number}: **{cleaners_disp}** submitted cleaning proof.\n"
+                            "Please approve & rate (1–5★) or reject."
+                        )
+                        await _send_review_media_to_approver(
+                            context.bot,
+                            user.id,
+                            wk_rec["photo_file_id"],
+                            False,
+                            review_caption,
+                            review_kb,
+                        )
+        except Exception as e:
+            logger.debug("Could not re-deliver pending review on /start: %s", e)
     else:
         # In a group chat
         await db.sync_telegram_profile(
@@ -1404,7 +1536,14 @@ async def menu_callback_handler(update: Update, context: ContextTypes.DEFAULT_TY
         text, keyboard = await get_schedule_content(dorm_id=dorm_id, user_id=user.id)
     elif action == "menu_done":
         if not is_cleaner:
-            alert_text = f"You are not on cleaning duty this week! Cleaners: {cleaners_str}" if cleaners_str else "You are not on cleaning duty this week."
+            is_solo = int(dorm.get("cleaners_per_week") or 2) == 1 or (cleaners_str and "&" not in cleaners_str and "," not in cleaners_str)
+            role_label = "Cleaner" if is_solo else "Cleaners"
+            unit_lower = "cycle" if int(dorm.get("cycle_interval_weeks") or 1) > 1 else "week"
+            alert_text = (
+                f"You are not on cleaning duty this {unit_lower}! {role_label}: {cleaners_str}"
+                if cleaners_str
+                else f"You are not on cleaning duty this {unit_lower}."
+            )
             try:
                 await query.answer(alert_text, show_alert=True)
             except Exception:
@@ -1479,9 +1618,12 @@ async def reply_keyboard_text_handler(update: Update, context: ContextTypes.DEFA
         dorm_id = dorm["dorm_id"]
         is_cleaner, _, cleaners_str = await get_user_week_role(user.id, dorm_id=dorm_id)
         if not is_cleaner:
-            cleaners_info = f"This week's cleaners are **{cleaners_str}**." if cleaners_str else "Duty has not started yet."
+            is_solo = int(dorm.get("cleaners_per_week") or 2) == 1 or (cleaners_str and "&" not in cleaners_str and "," not in cleaners_str)
+            unit_lower = "cycle" if int(dorm.get("cycle_interval_weeks") or 1) > 1 else "week"
+            role_phrase = "cleaner is" if is_solo else "cleaners are"
+            cleaners_info = f"This {unit_lower}'s {role_phrase} **{cleaners_str}**." if cleaners_str else "Duty has not started yet."
             await msg.reply_text(
-                f"ℹ️ **You are not on cleaning duty this week!**\n\n{cleaners_info}\n"
+                f"ℹ️ **You are not on cleaning duty this {unit_lower}!**\n\n{cleaners_info}\n"
                 "You don't need to submit anything. Use the buttons below to check your schedule or fines.",
                 parse_mode=ParseMode.MARKDOWN,
                 reply_markup=get_reply_keyboard(is_cleaner=False)

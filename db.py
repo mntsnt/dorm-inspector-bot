@@ -7,6 +7,7 @@ Provides 100% persistence across restarts, ACID transactions, and idempotency.
 
 import asyncio
 from datetime import date, datetime, timedelta, timezone
+import json
 import logging
 import os
 from pathlib import Path
@@ -367,6 +368,7 @@ def _init_db_sync_locked(db_path: Optional[Path] = None) -> None:
                 ai_api_key TEXT,
                 dorm_code TEXT,
                 cleaners_per_week INTEGER DEFAULT 2,
+                cycle_interval_weeks INTEGER DEFAULT 1,
                 expected_members INTEGER,
                 created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
                 updated_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
@@ -496,6 +498,8 @@ def _init_db_sync_locked(db_path: Optional[Path] = None) -> None:
             cursor.execute("ALTER TABLE dorms ADD COLUMN dorm_code TEXT;")
         if "cleaners_per_week" not in dorm_cols:
             cursor.execute("ALTER TABLE dorms ADD COLUMN cleaners_per_week INTEGER DEFAULT 2;")
+        if "cycle_interval_weeks" not in dorm_cols:
+            cursor.execute("ALTER TABLE dorms ADD COLUMN cycle_interval_weeks INTEGER DEFAULT 1;")
         if "expected_members" not in dorm_cols:
             cursor.execute("ALTER TABLE dorms ADD COLUMN expected_members INTEGER;")
 
@@ -1276,7 +1280,7 @@ def _get_admin_overview_sync() -> Dict[str, Any]:
         cursor = conn.cursor()
         cursor.execute("""
             SELECT dorm_id, topic_id, admin_id, dorm_name, fine_amount, start_date,
-                   status, dorm_code, cleaners_per_week, expected_members,
+                   status, dorm_code, cleaners_per_week, cycle_interval_weeks, expected_members,
                    CASE WHEN ai_api_key IS NOT NULL AND TRIM(ai_api_key) != '' THEN 1 ELSE 0 END AS has_ai_key,
                    created_at, updated_at
             FROM dorms
@@ -1453,6 +1457,7 @@ def _get_admin_overview_sync() -> Dict[str, Any]:
             "connected_members": connected_by_dorm.get(d_id, 0),
             "expected_members": d.get("expected_members"),
             "cleaners_per_week": int(d.get("cleaners_per_week") or 2),
+            "cycle_interval_weeks": int(d.get("cycle_interval_weeks") or 1),
             "fine_amount": int(d.get("fine_amount") or 100),
             "start_date": d.get("start_date") or "",
             "has_ai_key": has_ai,
@@ -1576,6 +1581,8 @@ def _admin_delete_dorm_sync(dorm_id: int) -> Tuple[bool, Dict[str, Any]]:
             "setup_notice_",
             "ai_notice_",
             "setup_step_",
+            "dorm_cycle_anchor_",
+            "late_join_until_",
         ):
             cursor.execute("DELETE FROM settings WHERE key = ?", (f"{prefix}{dorm_id}",))
         cursor.execute("DELETE FROM settings WHERE key LIKE ?", (f"announced_{dorm_id}_%",))
@@ -1708,6 +1715,7 @@ def _update_dorm_settings_sync(
     topic_id: Optional[int] = None,
     start_date: Optional[str] = None,
     cleaners_per_week: Optional[int] = None,
+    cycle_interval_weeks: Optional[int] = None,
 ) -> None:
     with _get_connection() as conn:
         if dorm_name is not None:
@@ -1720,6 +1728,9 @@ def _update_dorm_settings_sync(
             conn.execute("UPDATE dorms SET start_date = ?, updated_at = CURRENT_TIMESTAMP WHERE dorm_id = ?", (start_date, dorm_id))
         if cleaners_per_week is not None:
             conn.execute("UPDATE dorms SET cleaners_per_week = ?, updated_at = CURRENT_TIMESTAMP WHERE dorm_id = ?", (cleaners_per_week, dorm_id))
+        if cycle_interval_weeks is not None:
+            interval = max(1, min(4, int(cycle_interval_weeks)))
+            conn.execute("UPDATE dorms SET cycle_interval_weeks = ?, updated_at = CURRENT_TIMESTAMP WHERE dorm_id = ?", (interval, dorm_id))
         conn.commit()
 
 async def update_dorm_settings(
@@ -1729,9 +1740,57 @@ async def update_dorm_settings(
     topic_id: Optional[int] = None,
     start_date: Optional[str] = None,
     cleaners_per_week: Optional[int] = None,
+    cycle_interval_weeks: Optional[int] = None,
 ) -> None:
-    await asyncio.to_thread(_update_dorm_settings_sync, dorm_id, dorm_name, fine_amount, topic_id, start_date, cleaners_per_week)
+    await asyncio.to_thread(
+        _update_dorm_settings_sync,
+        dorm_id,
+        dorm_name,
+        fine_amount,
+        topic_id,
+        start_date,
+        cleaners_per_week,
+        cycle_interval_weeks,
+    )
     notify_dorm_change(dorm_id)
+
+def _set_dorm_interval_sync(
+    dorm_id: int,
+    interval_weeks: int,
+    anchor_payload: Optional[Dict[str, Any]] = None,
+    clear_anchor: bool = False,
+) -> bool:
+    interval = max(1, min(4, int(interval_weeks)))
+    with _get_connection() as conn:
+        cursor = conn.execute(
+            "UPDATE dorms SET cycle_interval_weeks = ?, updated_at = CURRENT_TIMESTAMP WHERE dorm_id = ?",
+            (interval, dorm_id),
+        )
+        if clear_anchor:
+            conn.execute("DELETE FROM settings WHERE key = ?", (f"dorm_cycle_anchor_{dorm_id}",))
+        elif anchor_payload is not None:
+            conn.execute(
+                """
+                INSERT INTO settings (key, value, updated_at)
+                VALUES (?, ?, CURRENT_TIMESTAMP)
+                ON CONFLICT(key) DO UPDATE SET value = excluded.value, updated_at = CURRENT_TIMESTAMP;
+                """,
+                (f"dorm_cycle_anchor_{dorm_id}", json.dumps(anchor_payload)),
+            )
+        conn.commit()
+        return cursor.rowcount == 1
+
+async def set_dorm_interval(
+    dorm_id: int,
+    interval_weeks: int,
+    anchor_payload: Optional[Dict[str, Any]] = None,
+    clear_anchor: bool = False,
+) -> bool:
+    resolved_id = _resolve_dorm_id(dorm_id)
+    ok = await asyncio.to_thread(_set_dorm_interval_sync, resolved_id, interval_weeks, anchor_payload, clear_anchor)
+    if ok:
+        notify_dorm_change(resolved_id)
+    return ok
 
 def _migrate_dorm_id_sync(old_dorm_id: int, new_dorm_id: int) -> bool:
     """Safely migrate a dorm and all related records when Telegram upgrades a group to a supergroup."""
@@ -2386,6 +2445,142 @@ async def auto_generate_dorm_pairs(dorm_id: int) -> List[Tuple[int, ...]]:
     notify_dorm_change(dorm_id)
     return teams
 
+def _rebalance_dorm_pairs_for_new_member_sync(dorm_id: int, new_user_id: int) -> List[Tuple[int, int, int]]:
+    """
+    Slot a newly added roommate into an already-configured dorm's rotation pairs
+    without altering existing pairs' relative order or past/current week records.
+    Also keeps expected_members synced so new members can stay connected smoothly.
+    """
+    with _get_connection() as conn:
+        cursor = conn.cursor()
+        cursor.execute("SELECT cleaners_per_week, expected_members, status FROM dorms WHERE dorm_id = ?", (dorm_id,))
+        d_row = cursor.fetchone()
+        if not d_row:
+            return []
+        team_size = int(d_row["cleaners_per_week"] or 2)
+        if team_size not in (1, 2, 3):
+            team_size = 2
+        expected_members = d_row["expected_members"]
+
+        cursor.execute("SELECT COUNT(*) AS cnt FROM dorm_members WHERE dorm_id = ?", (dorm_id,))
+        member_count = int(cursor.fetchone()["cnt"] or 0)
+        if expected_members is not None and member_count > int(expected_members):
+            conn.execute(
+                "UPDATE dorms SET expected_members = ?, updated_at = CURRENT_TIMESTAMP WHERE dorm_id = ?",
+                (member_count, dorm_id),
+            )
+
+        cursor.execute(
+            "SELECT pair_number, cleaner1_id, cleaner2_id, cleaner3_id FROM dorm_pairs WHERE dorm_id = ? ORDER BY pair_number ASC",
+            (dorm_id,),
+        )
+        pair_rows = [dict(r) for r in cursor.fetchall()]
+
+    if not pair_rows:
+        return _auto_generate_dorm_pairs_sync(dorm_id)
+
+    teams: List[List[int]] = []
+    already_present = False
+    for r in pair_rows:
+        c1 = int(r.get("cleaner1_id") or 0)
+        c2 = int(r.get("cleaner2_id") or 0)
+        c3 = int(r.get("cleaner3_id") or 0)
+        if new_user_id in (c1, c2, c3):
+            already_present = True
+        teams.append([c1, c2, c3])
+
+    if already_present:
+        return [(t[0], t[1], t[2]) for t in teams]
+
+    inserted = False
+    if team_size == 1:
+        # Fill any vacant 1-slot first, otherwise append cleanly at the end of rotation
+        for t in teams:
+            if t[0] == 0:
+                t[0] = new_user_id
+                inserted = True
+                break
+        if not inserted:
+            teams.append([new_user_id, 0, 0])
+    elif team_size == 2:
+        # 1. Fill any existing incomplete 1-person slot
+        for t in teams:
+            if t[0] == 0:
+                t[0] = new_user_id
+                inserted = True
+                break
+            if t[1] == 0:
+                t[1] = new_user_id
+                inserted = True
+                break
+        # 2. If a remainder 3-person team exists, split (c1, c2, c3) + new -> (c1, c2) & (c3, new)
+        if not inserted:
+            for idx, t in enumerate(teams):
+                if t[2] != 0:
+                    c3 = t[2]
+                    t[2] = 0
+                    teams.insert(idx + 1, [c3, new_user_id, 0])
+                    inserted = True
+                    break
+        # 3. Otherwise attach as 3rd cleaner on the final team (same convention as auto-generate for odd sizes)
+        if not inserted:
+            if len(teams[-1]) >= 3 and teams[-1][2] == 0:
+                teams[-1][2] = new_user_id
+            else:
+                teams.append([new_user_id, 0, 0])
+    else:  # team_size == 3
+        for t in teams:
+            if t[0] == 0:
+                t[0] = new_user_id
+                inserted = True
+                break
+            if t[1] == 0:
+                t[1] = new_user_id
+                inserted = True
+                break
+            if t[2] == 0:
+                t[2] = new_user_id
+                inserted = True
+                break
+        if not inserted:
+            teams.append([new_user_id, 0, 0])
+
+    result = [(t[0], t[1], t[2]) for t in teams]
+    _set_dorm_pairs_sync(dorm_id, result)
+    return result
+
+async def rebalance_dorm_pairs_for_new_member(dorm_id: int, new_user_id: int) -> List[Tuple[int, int, int]]:
+    resolved_id = _resolve_dorm_id(dorm_id)
+    teams = await asyncio.to_thread(_rebalance_dorm_pairs_for_new_member_sync, resolved_id, new_user_id)
+    notify_dorm_change(resolved_id)
+    return teams
+
+async def open_dorm_late_join(dorm_id: int, hours: int = 24) -> str:
+    """Open an active dorm's invite link for new roommates for `hours` hours."""
+    resolved_id = _resolve_dorm_id(dorm_id)
+    until = (config.get_current_time() + timedelta(hours=max(1, hours))).isoformat()
+    await set_setting(f"late_join_until_{resolved_id}", until)
+    return until
+
+async def close_dorm_late_join(dorm_id: int) -> None:
+    resolved_id = _resolve_dorm_id(dorm_id)
+    await set_setting(f"late_join_until_{resolved_id}", "")
+
+async def is_dorm_late_join_open(dorm_id: int) -> bool:
+    resolved_id = _resolve_dorm_id(dorm_id)
+    val = (await get_setting(f"late_join_until_{resolved_id}") or "").strip()
+    if not val:
+        return False
+    if val == "open":
+        return True
+    try:
+        until_dt = datetime.fromisoformat(val)
+        if until_dt.tzinfo is None:
+            until_dt = until_dt.replace(tzinfo=config.TIMEZONE)
+        return config.get_current_time() < until_dt
+    except ValueError:
+        return False
+
 # ---------------------------------------------------------------------------
 # Week Duty Operations (Scoped to dorm_id)
 # ---------------------------------------------------------------------------
@@ -2792,7 +2987,7 @@ async def update_photo_status(
     await asyncio.to_thread(_update_photo_status_sync, week_start, status, final_status, resolved_id, rating, review_text)
     notify_dorm_change(resolved_id)
 
-def _early_cleaning_bonus(week_start: str, cleaned_at: Optional[Any]) -> int:
+def _early_cleaning_bonus(week_start: str, cleaned_at: Optional[Any], interval_weeks: int = 1) -> int:
     if not cleaned_at:
         return 0
     try:
@@ -2804,7 +2999,13 @@ def _early_cleaning_bonus(week_start: str, cleaned_at: Optional[Any]) -> int:
     except (TypeError, ValueError):
         logger.warning("Cannot calculate early-cleaning bonus for timestamp %r", cleaned_at)
         return 0
-    return max(0, 5 - day_offset) if 0 <= day_offset <= 4 else 0
+    interval = max(1, min(4, int(interval_weeks or 1)))
+    if interval == 1:
+        return max(0, 5 - day_offset) if 0 <= day_offset <= 4 else 0
+    cycle_days = interval * 7 - 3  # Monday to final Friday inclusive span (0..cycle_days)
+    if not (0 <= day_offset <= cycle_days):
+        return 0
+    return max(0, min(5, ((cycle_days - day_offset) * 5) // cycle_days))
 
 def _approve_week_and_award_tokens_sync(
     week_start: str,
@@ -2828,9 +3029,14 @@ def _approve_week_and_award_tokens_sync(
         if not week or week["final_status"] != "pending" or week["photo_status"] != "submitted":
             return None
 
+        cursor.execute("SELECT cycle_interval_weeks FROM dorms WHERE dorm_id = ?", (target_id,))
+        d_row = cursor.fetchone()
+        interval_weeks = int((d_row["cycle_interval_weeks"] if d_row and d_row["cycle_interval_weeks"] else 1))
+
         early_bonus = _early_cleaning_bonus(
             week_start,
-            week["done_reported_at"] or week["photo_submitted_at"]
+            week["done_reported_at"] or week["photo_submitted_at"],
+            interval_weeks=interval_weeks,
         )
         tokens_each = stars * 5 + early_bonus
         cursor.execute("""

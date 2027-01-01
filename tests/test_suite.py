@@ -3979,5 +3979,311 @@ class TestDormInspectorBot(unittest.IsolatedAsyncioTestCase):
         self.assertIn("Could not DM **Dawit**", err_reply)
         self.assertIn("blocked", err_reply.lower())
 
+    async def test_document_photo_approval_and_start_deep_links(self):
+        """Approving an image-document caption message uses edit_message_caption and DM /start delivers pending proof."""
+        from handlers import approval, commands
+
+        await db.init_db()
+        dorm_id = -1007788001
+        await db.create_or_update_dorm(
+            dorm_id=dorm_id,
+            admin_id=1101,
+            dorm_name="Doc Approval Dorm",
+            start_date="2026-12-28",
+            status="active",
+        )
+        for uid, name in ((1101, "Alice"), (1102, "Bob"), (1103, "Charlie"), (1104, "Dana")):
+            await db.add_dorm_member(dorm_id, uid, name, chat_id=uid, is_admin=1 if uid == 1101 else 0)
+        await db.set_dorm_pairs(dorm_id, [(1101, 1102), (1103, 1104)])
+        await db.get_or_create_week("2026-12-28", 1, 1101, 1102, [1103], dorm_id=dorm_id)
+        with patch("config.get_current_time", return_value=datetime(2026, 12, 29, 10, 0, tzinfo=config.TIMEZONE)):
+            await db.submit_photo("2026-12-28", "doc_file_id_123", 1101, dorm_id=dorm_id)
+
+        # 1. /start?start=submit triggers submission flow for on-duty cleaner Alice
+        submit_upd = MagicMock()
+        submit_upd.effective_user.id = 1101
+        submit_upd.effective_user.first_name = "Alice"
+        submit_upd.effective_user.username = "alice"
+        submit_upd.effective_chat.id = 1101
+        submit_upd.effective_chat.type = "private"
+        submit_upd.effective_message.reply_text = AsyncMock()
+        submit_ctx = MagicMock()
+        submit_ctx.args = ["submit"]
+        with patch("config.get_current_date", return_value=date(2026, 12, 29)):
+            await commands.start_command(submit_upd, submit_ctx)
+        submit_upd.effective_message.reply_text.assert_awaited()
+
+        # 2. Normal DM /start as approver (Charlie 1103) re-delivers the pending photo review card
+        approver_start_upd = MagicMock()
+        approver_start_upd.effective_user.id = 1103
+        approver_start_upd.effective_user.first_name = "Charlie"
+        approver_start_upd.effective_user.username = "charlie"
+        approver_start_upd.effective_chat.id = 1103
+        approver_start_upd.effective_chat.type = "private"
+        approver_start_upd.effective_message.reply_text = AsyncMock()
+        approver_ctx = MagicMock()
+        approver_ctx.args = []
+        approver_ctx.user_data = {}
+        approver_ctx.bot.send_photo = AsyncMock()
+        with patch("config.get_current_date", return_value=date(2026, 12, 29)):
+            await commands.start_command(approver_start_upd, approver_ctx)
+        approver_ctx.bot.send_photo.assert_awaited_once()
+        self.assertEqual(approver_ctx.bot.send_photo.call_args.kwargs["chat_id"], 1103)
+        self.assertEqual(approver_ctx.bot.send_photo.call_args.kwargs["photo"], "doc_file_id_123")
+
+        # 3. Approver taps Approve on an uncompressed document message -> edit_message_caption succeeds
+        doc_query = MagicMock()
+        doc_query.data = f"approve_{dorm_id}_2026-12-28"
+        doc_query.from_user.id = 1103
+        doc_query.message.photo = None
+        doc_query.message.text = None
+        doc_query.message.caption = "Photo proof"
+        doc_query.message.document = MagicMock(file_id="doc_file_id_123")
+        doc_query.answer = AsyncMock()
+        doc_query.edit_message_caption = AsyncMock()
+        doc_query.edit_message_text = AsyncMock(side_effect=AssertionError("Should edit caption, not text"))
+
+        doc_upd = MagicMock()
+        doc_upd.callback_query = doc_query
+        await approval.approve_photo_callback(doc_upd, MagicMock())
+        doc_query.edit_message_caption.assert_awaited_once()
+
+        # 4. Approver rates 5 stars on that document message -> approves and awards tokens
+        rate_query = MagicMock()
+        rate_query.data = f"rate_5_{dorm_id}_2026-12-28"
+        rate_query.from_user.id = 1103
+        rate_query.message.photo = None
+        rate_query.message.text = None
+        rate_query.message.caption = "Rate 1-5"
+        rate_query.message.document = MagicMock(file_id="doc_file_id_123")
+        rate_query.answer = AsyncMock()
+        rate_query.edit_message_caption = AsyncMock()
+        rate_ctx = MagicMock()
+        rate_ctx.bot.send_photo = AsyncMock()
+        rate_ctx.bot.send_message = AsyncMock()
+
+        rate_upd = MagicMock()
+        rate_upd.callback_query = rate_query
+        await approval.rate_photo_callback(rate_upd, rate_ctx)
+        rate_query.edit_message_caption.assert_awaited_once()
+        wk = await db.get_week("2026-12-28", dorm_id=dorm_id)
+        self.assertEqual(wk["final_status"], "completed")
+        self.assertEqual(wk["rating"], 5)
+
+    async def test_multi_week_cleaning_interval_and_midstream_anchor(self):
+        """2-week cadence spans two calendar weeks with final Friday deadline and mid-stream change preserves history."""
+        from scheduler import get_dorm_week_info
+        from handlers import admin, commands
+
+        await db.init_db()
+        dorm_id = -1007788002
+        await db.create_or_update_dorm(
+            dorm_id=dorm_id,
+            admin_id=1201,
+            dorm_name="Biweekly Dorm",
+            start_date="2026-11-23",
+            status="active",
+        )
+        await db.update_dorm_settings(dorm_id, cycle_interval_weeks=2)
+        for uid, name in ((1201, "Liam"), (1202, "Noah"), (1203, "Emma"), (1204, "Olivia")):
+            await db.add_dorm_member(dorm_id, uid, name, chat_id=uid, is_admin=1 if uid == 1201 else 0)
+        await db.set_dorm_pairs(dorm_id, [(1201, 1202), (1203, 1204)])
+        dorm = await db.get_dorm(dorm_id)
+        pairs = await db.get_dorm_pairs(dorm_id)
+        members = await db.get_dorm_members(dorm_id)
+        members_by_id = {m["user_id"]: m["name"] for m in members}
+
+        # Cycle 1 covers Nov 23 (wk1) and Nov 30 (wk2) with Friday Dec 4 deadline
+        w_a = get_dorm_week_info(dorm, pairs, members_by_id, target_date=date(2026, 11, 24))
+        w_b = get_dorm_week_info(dorm, pairs, members_by_id, target_date=date(2026, 12, 2))
+        w_next = get_dorm_week_info(dorm, pairs, members_by_id, target_date=date(2026, 12, 8))
+        self.assertEqual(w_a.week_number, 1)
+        self.assertEqual(w_b.week_number, 1)
+        self.assertEqual(w_a.week_start, "2026-11-23")
+        self.assertEqual(w_b.week_start, "2026-11-23")
+        self.assertEqual(w_a.friday_date, date(2026, 12, 4))
+        self.assertEqual(w_next.week_number, 2)
+        self.assertEqual(w_next.week_start, "2026-12-07")
+        self.assertEqual(w_next.friday_date, date(2026, 12, 18))
+
+        with patch("config.get_current_date", return_value=date(2026, 11, 24)):
+            sched_text, _ = await commands.get_schedule_content(dorm_id=dorm_id, user_id=1201)
+        self.assertIn("every 2 weeks", sched_text)
+        self.assertIn("Cycle 1 (Nov 23 – Dec 04)", sched_text)
+        self.assertIn("Cycle 2 (Dec 07 – Dec 18)", sched_text)
+
+        # Mid-stream switch to every 3 weeks while Cycle 1 exists in DB
+        await db.get_or_create_week("2026-11-23", 1, 1201, 1202, [1203], dorm_id=dorm_id)
+        with patch("config.get_current_date", return_value=date(2026, 11, 25)):
+            ok, msg = await admin._apply_dorm_interval_change(dorm, 3)
+        self.assertTrue(ok)
+        self.assertIn("every 3 weeks", msg)
+
+        updated_dorm = await db.get_dorm(dorm_id)
+        # During Dec 2 (inside original Cycle 1), Cycle 1 remains untouched; Dec 7 starts Cycle 2 on 3-week cadence
+        cur_still = get_dorm_week_info(updated_dorm, pairs, members_by_id, target_date=date(2026, 12, 2))
+        c2 = get_dorm_week_info(updated_dorm, pairs, members_by_id, target_date=date(2026, 12, 8))
+        c3 = get_dorm_week_info(updated_dorm, pairs, members_by_id, target_date=date(2026, 12, 29))
+        self.assertEqual(cur_still.week_number, 1)
+        self.assertEqual(c2.week_number, 2)
+        self.assertEqual(c2.friday_date, date(2026, 12, 25))
+        self.assertEqual(c3.week_number, 3)
+        self.assertEqual(c3.week_start, "2026-12-28")
+
+    async def test_solo_cleaner_singular_wording_and_safety(self):
+        """1-cleaner dorms use singular wording ('I cleaned', 'Cleaner') and never treat cleaner2_id=0 as a user."""
+        from scheduler import send_dorm_announcement
+        from handlers import approval, commands
+
+        await db.init_db()
+        dorm_id = -1007788003
+        await db.create_or_update_dorm(
+            dorm_id=dorm_id,
+            admin_id=1301,
+            dorm_name="Solo Dorm",
+            start_date="2026-12-28",
+            cleaners_per_week=1,
+            status="active",
+        )
+        await db.add_dorm_member(dorm_id, 1301, "Andualem", chat_id=1301, is_admin=1)
+        await db.add_dorm_member(dorm_id, 1302, "Robel", chat_id=1302)
+        await db.set_dorm_pairs(dorm_id, [(1301, 0), (1302, 0)])
+
+        ctx = MagicMock()
+        ctx.bot.send_message = AsyncMock()
+        ctx.bot.send_photo = AsyncMock()
+        with (
+            patch("config.get_current_date", return_value=date(2026, 12, 28)),
+            patch("config.get_current_time", return_value=datetime(2026, 12, 28, 8, 5, tzinfo=config.TIMEZONE)),
+        ):
+            ok, _ = await send_dorm_announcement(ctx, dorm_id)
+        self.assertTrue(ok)
+
+        grp_photo = next((c for c in ctx.bot.send_photo.call_args_list if c.kwargs.get("chat_id") == dorm_id), None)
+        grp_msg = next((c for c in ctx.bot.send_message.call_args_list if c.kwargs.get("chat_id") == dorm_id), None)
+        grp_call = grp_photo or grp_msg
+        self.assertIsNotNone(grp_call, "Group announcement was not sent")
+        grp_text = grp_call.kwargs.get("caption") if grp_photo else grp_call.kwargs.get("text", "")
+        self.assertIn("Cleaner this week:", grp_text)
+        self.assertNotIn("Cleaners", grp_text)
+        dm_call = next((c for c in ctx.bot.send_message.call_args_list if c.kwargs.get("chat_id") == 1301), None)
+        self.assertIsNotNone(dm_call, "Solo cleaner DM was not sent")
+        kb_texts = [b.text for row in dm_call.kwargs["reply_markup"].inline_keyboard for b in row]
+        self.assertIn("✅ I cleaned", kb_texts)
+        self.assertNotIn("✅ We cleaned", kb_texts)
+
+        with patch("config.get_current_date", return_value=date(2026, 12, 29)):
+            status_text, _ = await commands.get_status_content(1301, dorm_id=dorm_id)
+        self.assertIn("Cleaner: **Andualem**", status_text)
+        self.assertNotIn("Cleaners:", status_text)
+        self.assertNotIn("ID 0", status_text)
+
+        # Confirming not cleaned must skip cleaner2_id == 0 cleanly
+        not_clean_q = MagicMock()
+        not_clean_q.data = f"fconfirm_notclean_{dorm_id}_2026-12-28"
+        not_clean_q.from_user.id = 1302
+        not_clean_q.message.photo = None
+        not_clean_q.message.text = "Check"
+        not_clean_q.answer = AsyncMock()
+        not_clean_q.edit_message_text = AsyncMock()
+        nq_upd = MagicMock()
+        nq_upd.callback_query = not_clean_q
+        nq_ctx = MagicMock()
+        nq_ctx.bot.send_message = AsyncMock()
+        nq_ctx.bot.send_photo = AsyncMock()
+        await approval.confirm_not_cleaned_callback(nq_upd, nq_ctx)
+        notified_ids = {c.kwargs.get("chat_id") for c in nq_ctx.bot.send_message.call_args_list}
+        notified_ids |= {c.kwargs.get("chat_id") for c in nq_ctx.bot.send_photo.call_args_list}
+        self.assertNotIn(0, notified_ids)
+        self.assertIn(1301, notified_ids)
+
+    async def test_post_launch_late_join_invite_and_rebalance(self):
+        """Admin /invite or /addmember adds a roommate mid-rotation without altering existing weeks or fines."""
+        from handlers import admin, commands
+
+        await db.init_db()
+        dorm_id = -1007788004
+        await db.create_or_update_dorm(
+            dorm_id=dorm_id,
+            admin_id=1401,
+            dorm_name="Growing Dorm",
+            start_date="2026-12-28",
+            cleaners_per_week=2,
+            status="setup",
+        )
+        await db.set_dorm_expected_members(dorm_id, 4)
+        await db.create_or_update_dorm(
+            dorm_id=dorm_id,
+            admin_id=1401,
+            dorm_name="Growing Dorm",
+            start_date="2026-12-28",
+            cleaners_per_week=2,
+            status="active",
+        )
+        for uid, name in ((1401, "Yonas"), (1402, "Miki"), (1403, "Bini"), (1404, "Sami")):
+            await db.add_dorm_member(dorm_id, uid, name, chat_id=uid, is_admin=1 if uid == 1401 else 0)
+        await db.set_dorm_pairs(dorm_id, [(1401, 1402), (1403, 1404)])
+        await db.get_or_create_week("2026-12-28", 1, 1401, 1402, [1403], dorm_id=dorm_id)
+        await db.create_fines_for_week("2026-12-28", 1401, "Yonas", 1402, "Miki", 50, dorm_id=dorm_id)
+
+        # 1. Uninvited stranger cannot join while invite window is closed
+        blocked_upd = MagicMock()
+        blocked_upd.effective_user.id = 1405
+        blocked_upd.effective_user.first_name = "Newbie"
+        blocked_upd.effective_user.username = "newbie"
+        blocked_upd.effective_chat.id = 1405
+        blocked_upd.effective_chat.type = "private"
+        blocked_upd.effective_message.reply_text = AsyncMock()
+        ctx = MagicMock()
+        ctx.args = [f"join_{abs(dorm_id)}"]
+        ctx.user_data = {}
+        await commands.start_command(blocked_upd, ctx)
+        self.assertIn("closed", blocked_upd.effective_message.reply_text.call_args[0][0].lower())
+        self.assertIsNone(await db.get_dorm_member(dorm_id, 1405))
+
+        # 2. Admin opens /invite -> late join succeeds & balances/weeks stay intact while slot is created
+        inv_upd = MagicMock()
+        inv_upd.effective_user.id = 1401
+        inv_upd.effective_chat.id = dorm_id
+        inv_upd.effective_chat.type = "supergroup"
+        inv_upd.effective_message.reply_to_message = None
+        inv_upd.effective_message.reply_text = AsyncMock()
+        inv_ctx = MagicMock()
+        inv_ctx.bot.get_me = AsyncMock(return_value=MagicMock(username="DormTestBot"))
+        await admin.invite_member_command(inv_upd, inv_ctx)
+        self.assertTrue(await db.is_dorm_late_join_open(dorm_id))
+
+        ctx.bot.send_message = AsyncMock()
+        ctx.bot.send_photo = AsyncMock()
+        blocked_upd.effective_message.reply_text.reset_mock()
+        await commands.start_command(blocked_upd, ctx)
+        self.assertIsNotNone(await db.get_dorm_member(dorm_id, 1405))
+        pairs_5 = await db.get_dorm_pairs(dorm_id)
+        flat_5 = [uid for p in pairs_5 for uid in (p["cleaner1_id"], p["cleaner2_id"], p["cleaner3_id"]) if uid]
+        self.assertIn(1405, flat_5)
+
+        # 3. Admin replies /addmember to 6th user -> pairs cleanly into 3 pairs while Week 1 & fines remain untouched
+        add_upd = MagicMock()
+        add_upd.effective_user.id = 1401
+        add_upd.effective_chat.id = dorm_id
+        add_upd.effective_chat.type = "supergroup"
+        reply_target = MagicMock()
+        reply_target.from_user.id = 1406
+        reply_target.from_user.first_name = "Tola"
+        reply_target.from_user.username = "tola"
+        reply_target.from_user.is_bot = False
+        add_upd.effective_message.reply_to_message = reply_target
+        add_upd.effective_message.reply_text = AsyncMock()
+        await admin.invite_member_command(add_upd, inv_ctx)
+
+        pairs_6 = await db.get_dorm_pairs(dorm_id)
+        self.assertEqual(len(pairs_6), 3)
+        flat_6 = {uid for p in pairs_6 for uid in (p["cleaner1_id"], p["cleaner2_id"], p["cleaner3_id"]) if uid}
+        self.assertEqual(flat_6, {1401, 1402, 1403, 1404, 1405, 1406})
+        wk1 = await db.get_week("2026-12-28", dorm_id=dorm_id)
+        self.assertEqual((wk1["cleaner1_id"], wk1["cleaner2_id"]), (1401, 1402))
+        fines = await db.get_unpaid_fines_summary(dorm_id)
+        self.assertEqual(sum(f["total_unpaid"] for f in fines), 100)
+
 if __name__ == "__main__":
     unittest.main()

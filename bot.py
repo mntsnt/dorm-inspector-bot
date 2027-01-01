@@ -190,6 +190,8 @@ async def post_init(application: Application) -> None:
             BotCommand("inspector", "Ask The Inspector AI any question"),
             BotCommand("setup", "Setup or reconfigure this dorm (Admin)"),
             BotCommand("setapprover", "Assign this week's approver (Admin)"),
+            BotCommand("setinterval", "Set cleaning interval (every 1-4 weeks, Admin)"),
+            BotCommand("invite", "Invite/add a new roommate after launch (Admin)"),
             BotCommand("setmembers", "Set total roommate count during setup"),
             BotCommand("help", "View commands and cleaning rules"),
         ]
